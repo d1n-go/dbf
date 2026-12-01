@@ -81,6 +81,7 @@ var (
 	ErrNull                = errors.New("null or blank value")
 	ErrNoRandomAccess      = errors.New("input does not support random access")
 	ErrRecordOutOfRange    = errors.New("record index out of range")
+	ErrFieldIndex          = errors.New("field index out of range")
 )
 
 // FileType represents the type of DBF file format.
@@ -321,13 +322,16 @@ func WithCP1252() Option {
 // defaultBufferSize is the default amount of record data read at once.
 const defaultBufferSize = 1 << 20
 
+// maxBufferSize caps WithBufferSize.
+const maxBufferSize = 1 << 30
+
 // WithBufferSize sets how many bytes of records Next reads from the input at
-// once (rounded down to whole records, at least one). The default is 1 MiB.
-// Values <= 0 are ignored.
+// once (rounded down to whole records, at least one). The default is 1 MiB,
+// the maximum 1 GiB. Values <= 0 are ignored.
 func WithBufferSize(n int) Option {
 	return func(r *Reader) {
 		if n > 0 {
-			r.bufferSize = n
+			r.bufferSize = min(n, maxBufferSize)
 		}
 	}
 }
@@ -365,6 +369,9 @@ func WithStrict() Option {
 //	file, _ := os.Open("data.dbf")
 //	reader, err := dbf.New(file, dbf.WithCP866())
 func New(r io.Reader, opts ...Option) (*Reader, error) {
+	if r == nil {
+		return nil, errors.New("dbf: nil reader")
+	}
 	reader := &Reader{
 		reader:     bufio.NewReader(r),
 		bufferSize: defaultBufferSize,
@@ -382,7 +389,9 @@ func New(r io.Reader, opts ...Option) (*Reader, error) {
 
 	// apply options
 	for _, opt := range opts {
-		opt(reader)
+		if opt != nil {
+			opt(reader)
+		}
 	}
 
 	// read file metadata (header)
@@ -887,7 +896,8 @@ func (r *Reader) fill() bool {
 		return false
 	}
 	size := int(r.recordBytesNumber)
-	n := int(min(uint32(max(r.bufferSize/size, 1)), r.limit-r.currentRecord))
+	// bufferSize is at most maxBufferSize, so the product cannot overflow
+	n := int(min(int64(max(r.bufferSize/size, 1)), int64(r.limit-r.currentRecord)))
 	if len(r.chunk) < n*size {
 		r.chunk = make([]byte, n*size)
 	}

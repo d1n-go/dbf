@@ -131,7 +131,9 @@ func (r *Reader) Split(n int) ([]*Reader, error) {
 // without locking. The Row is valid only during the call.
 //
 // Reading stops at the first error returned by fn or by reading, and that
-// error is returned. Afterwards this Reader is at the end of its records.
+// error is returned. If fn panics, the other workers stop and ReadParallel
+// panics with the same value in the calling goroutine, where it can be
+// recovered. Afterwards this Reader is at the end of its records.
 func (r *Reader) ReadParallel(workers int, fn func(worker int, row Row) error) error {
 	if workers <= 0 {
 		workers = runtime.GOMAXPROCS(0)
@@ -145,10 +147,13 @@ func (r *Reader) ReadParallel(workers int, fn func(worker int, row Row) error) e
 	}
 
 	var (
-		wg       sync.WaitGroup
-		stop     atomic.Bool
-		errOnce  sync.Once
-		firstErr error
+		wg         sync.WaitGroup
+		stop       atomic.Bool
+		errOnce    sync.Once
+		firstErr   error
+		panicOnce  sync.Once
+		panicked   bool
+		panicValue any
 	)
 	fail := func(err error) {
 		errOnce.Do(func() { firstErr = err })
@@ -156,6 +161,14 @@ func (r *Reader) ReadParallel(workers int, fn func(worker int, row Row) error) e
 	}
 	for w, p := range parts {
 		wg.Go(func() {
+			defer func() {
+				// a panic in a worker goroutine could not be recovered by the
+				// caller; hand it over to the calling goroutine instead
+				if v := recover(); v != nil {
+					panicOnce.Do(func() { panicked, panicValue = true, v })
+					stop.Store(true)
+				}
+			}()
 			for !stop.Load() && p.Next() {
 				row, err := p.Row()
 				if err == nil {
@@ -172,5 +185,8 @@ func (r *Reader) ReadParallel(workers int, fn func(worker int, row Row) error) e
 		})
 	}
 	wg.Wait()
+	if panicked {
+		panic(panicValue)
+	}
 	return firstErr
 }

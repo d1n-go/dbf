@@ -26,6 +26,9 @@ jobs:
       - name: Test with coverage
         run: go test -race -covermode=atomic -coverprofile=coverage.out ./...
 
+      - name: Test on 32-bit (int is 32 bits)
+        run: GOARCH=386 CGO_ENABLED=0 go test ./...
+
       - name: Test CLI
         working-directory: cmd/dbf
         run: go test -race ./...

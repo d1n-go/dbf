@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -137,9 +138,17 @@ func (m *memoFile) appendRange(dst []byte, block, off, n int64) ([]byte, error) 
 	if n > m.size-off {
 		return dst, fmt.Errorf("%w: block %d length %d exceeds the %d-byte file", ErrInvalidMemo, block, n, m.size)
 	}
+	if n > int64(math.MaxInt-len(dst)) { // only possible where int is 32 bits
+		return dst, fmt.Errorf("%w: block %d length %d is too large", ErrInvalidMemo, block, n)
+	}
 	start := len(dst)
 	dst = slices.Grow(dst, int(n))[:start+int(n)]
-	if _, err := m.ra.ReadAt(dst[start:], off); err != nil && !errors.Is(err, io.EOF) {
+	got, err := m.ra.ReadAt(dst[start:], off)
+	if got < int(n) {
+		// the data ends early: the size given to WithMemo was too large
+		if err == nil || errors.Is(err, io.EOF) {
+			return dst[:start], fmt.Errorf("%w: block %d is truncated: %w", ErrInvalidMemo, block, io.ErrUnexpectedEOF)
+		}
 		return dst[:start], fmt.Errorf("read memo block %d: %w", block, err)
 	}
 	return dst, nil
@@ -153,11 +162,16 @@ func (m *memoFile) appendTerminated(dst []byte, block, off int64) ([]byte, error
 		n := int(min(step, m.size-off))
 		start := len(dst)
 		dst = slices.Grow(dst, n)[:start+n]
-		if _, err := m.ra.ReadAt(dst[start:], off); err != nil && !errors.Is(err, io.EOF) {
+		got, err := m.ra.ReadAt(dst[start:], off)
+		if err != nil && !errors.Is(err, io.EOF) {
 			return dst[:start], fmt.Errorf("read memo block %d: %w", block, err)
 		}
+		dst = dst[:start+got] // never return bytes that were not read
 		if i := bytes.IndexByte(dst[start:], 0x1A); i >= 0 {
 			return dst[:start+i], nil
+		}
+		if got < n {
+			return dst, nil // the data ends early: the text runs to the end
 		}
 		off += int64(n)
 	}
@@ -246,6 +260,9 @@ func findSibling(base, ext string) string {
 
 // memoBlock returns the memo block number stored in field i.
 func (row Row) memoBlock(i int) (int64, error) {
+	if err := row.check(i); err != nil {
+		return 0, err
+	}
 	f := &row.r.fields[i]
 	if !row.r.isMemoField(f) {
 		return 0, unsupported(f, "Memo")
@@ -281,6 +298,9 @@ func (row Row) Memo(i int) ([]byte, error) {
 // decoded to UTF-8, the stored bytes for binary memos (G, P, W, dBase B, and
 // M with the VFP binary flag). See AppendMemo.
 func (row Row) MemoString(i int) (string, error) {
+	if err := row.check(i); err != nil {
+		return "", err
+	}
 	raw, err := row.AppendMemo(row.r.memoBuf[:0], i)
 	row.r.memoBuf = raw[:0]
 	if err != nil {
