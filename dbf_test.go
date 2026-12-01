@@ -17,6 +17,7 @@ import (
 
 	"golang.org/x/text/encoding"
 	"golang.org/x/text/encoding/charmap"
+	"golang.org/x/text/encoding/japanese"
 	"golang.org/x/text/transform"
 )
 
@@ -1103,24 +1104,47 @@ func TestStringFieldsCountWithPadding(t *testing.T) {
 	}
 }
 
-func TestCharmapByLDID(t *testing.T) {
+func TestEncodingByLDID(t *testing.T) {
 	tests := []struct {
 		ldid byte
-		want *charmap.Charmap
+		want encoding.Encoding
 	}{
 		{0x26, charmap.CodePage866},
 		{0x65, charmap.CodePage866},
 		{0x64, charmap.CodePage852},
 		{0xC9, charmap.Windows1251},
 		{0x03, charmap.Windows1252},
+		{0x57, charmap.Windows1252},
 		{0x01, charmap.CodePage437},
 		{0x02, charmap.CodePage850},
+		{0xC8, charmap.Windows1250},
+		{0x96, charmap.MacintoshCyrillic},
+		{0x7B, japanese.ShiftJIS},
+		{0x00, nil},
+		{0x6A, nil}, // CP737 has no x/text implementation
 		{0xFF, nil},
 	}
 	for _, tt := range tests {
-		if got := charmapByLDID(tt.ldid); got != tt.want {
-			t.Errorf("charmapByLDID(0x%02X) = %v, want %v", tt.ldid, got, tt.want)
+		if got := encodingByLDID(tt.ldid); got != tt.want {
+			t.Errorf("encodingByLDID(0x%02X) = %v, want %v", tt.ldid, got, tt.want)
 		}
+	}
+}
+
+func TestMultiByteLDID(t *testing.T) {
+	name, _ := japanese.ShiftJIS.NewEncoder().String("東京")
+	data := buildDBF(0x03, []testField{{"CITY", 'C', 8, 0}}, []byte(name+"    "))
+	data[29] = 0x7B // Shift-JIS
+	r, err := New(bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("New() failed: %v", err)
+	}
+	if r.text != nil {
+		t.Error("a multi-byte encoding must not use the single-byte table")
+	}
+	records, err := r.ReadAll()
+	if err != nil || records[0].Data["CITY"] != "東京" {
+		t.Errorf("ReadAll() = %v, %v; want CITY 東京", records, err)
 	}
 }
 
@@ -1887,5 +1911,60 @@ func TestDecoderErrors(t *testing.T) {
 				t.Errorf("ReadAll() returned %d records, want the one before the failure", len(records))
 			}
 		})
+	}
+}
+
+func TestClipperLongCharField(t *testing.T) {
+	// C(300): low byte 44 in the length, high byte 1 in the decimal count
+	value := strings.Repeat("x", 299) + " "
+	data := buildDBF(0x03, []testField{{"ID", 'N', 3, 0}, {"TEXT", 'C', 44, 0}}, []byte("  7"+value))
+	// buildDBF sized the record for C(44); patch the record size and decimal count
+	binary.LittleEndian.PutUint16(data[10:], 1+3+300)
+	data[32+32+17] = 1
+	r, err := New(bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("New() failed: %v", err)
+	}
+	if f := r.Fields()[1]; f.Length != 300 || f.DecimalCount != 0 {
+		t.Errorf("TEXT field = length %d, decimals %d; want 300, 0", f.Length, f.DecimalCount)
+	}
+	records, err := r.ReadAll()
+	if err != nil || records[0].Data["TEXT"] != strings.Repeat("x", 299) || records[0].Data["ID"] != "7" {
+		t.Errorf("ReadAll() = %v, %v", records, err)
+	}
+
+	// the decimal count is not taken as a length when the sizes already agree
+	data = buildDBF(0x03, []testField{{"TEXT", 'C', 4, 0}}, []byte("abcd"))
+	data[32+17] = 1
+	if r, err := New(bytes.NewReader(data)); err != nil || r.Fields()[0].Length != 4 {
+		t.Errorf("New() = %v; want C(4) kept", err)
+	}
+}
+
+func TestDBase7Rejected(t *testing.T) {
+	// level 7: 32-byte header, 32-byte language driver name, 4 reserved bytes, 48-byte descriptors
+	header := make([]byte, 32)
+	header[0] = 0x04
+	binary.LittleEndian.PutUint32(header[4:], 0)
+	binary.LittleEndian.PutUint16(header[8:], 32+32+4+48+1)
+	binary.LittleEndian.PutUint16(header[10:], 1+10)
+	driver := make([]byte, 36)
+	copy(driver, "DBWINUS0")
+	descriptor := make([]byte, 48)
+	copy(descriptor, "NAME")
+	descriptor[32] = 'C'
+	descriptor[33] = 10
+	data := concat(header, driver, descriptor, []byte{0x0D})
+	if _, err := New(bytes.NewReader(data), WithCP1252()); !errors.Is(err, ErrInvalidFileType) || !strings.Contains(err.Error(), "dBase 7") {
+		t.Errorf("New() = %v, want ErrInvalidFileType naming dBase 7", err)
+	}
+	data[0] = 0x8C
+	if _, err := New(bytes.NewReader(data), WithCP1252()); !errors.Is(err, ErrInvalidFileType) || !strings.Contains(err.Error(), "dBase 7") {
+		t.Errorf("New() of 0x8C = %v, want ErrInvalidFileType naming dBase 7", err)
+	}
+	// a dBase IV table with version 4 and ordinary descriptors still opens
+	data = buildDBF(0x04, []testField{{"NAME", 'C', 4, 0}}, []byte("abcd"))
+	if _, err := New(bytes.NewReader(data)); err != nil {
+		t.Errorf("New() of a 0x04 table with 32-byte descriptors = %v", err)
 	}
 }

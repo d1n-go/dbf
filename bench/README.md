@@ -98,3 +98,22 @@ Same run conditions; the other rows did not change.
 | d1n-go/dbf ReadParallel Scan into struct | 0.40 s | 1457 | 199 | 7.0 | 392 | 34 MB |
 
 The 7 allocations per record are the 7 decoded strings in the struct.
+
+### v1.5.0
+
+All features merged; a fresh run of the whole table.
+
+| library | time | MB/s | ns/rec | allocs/rec | B/rec | max RSS |
+|---|---|---|---|---|---|---|
+| d1n-go/dbf Next/Read | 1.72 s | 337 | 861 | 21.0 | 1506 | 12 MB |
+| d1n-go/dbf ReadAll | 1.96 s | 295 | 982 | 21.0 | 1530 | 3040 MB |
+| d1n-go/dbf Row.String | 1.02 s | 569 | 510 | 16.0 | 242 | 11 MB |
+| d1n-go/dbf Row.AppendString | 0.62 s | 936 | 310 | 0.0 | 1 | 6 MB |
+| d1n-go/dbf Row typed | 1.45 s | 399 | 727 | 20.0 | 376 | 12 MB |
+| d1n-go/dbf Scan into struct | 1.65 s | 352 | 823 | 7.0 | 389 | 12 MB |
+| d1n-go/dbf ReadParallel AppendString | 0.14 s | 4106 | 71 | 0.0 | 4 | 15 MB |
+| d1n-go/dbf ReadParallel typed | 0.39 s | 1504 | 193 | 20.0 | 379 | 31 MB |
+| d1n-go/dbf ReadParallel Scan into struct | 0.41 s | 1407 | 206 | 7.0 | 392 | 30 MB |
+| SebastiaanKlippert/go-foxpro-dbf v1.2.0 | 4.91 s | 118 | 2454 | 39.3 | 1875 | 12 MB |
+| LindsayBradford/go-dbf v1.0.0-aplha.4 | 8.30 s | 70 | 4149 | 45.0 | 2571 | 1137 MB |
+| valentin-kaiser/go-dbase v1.14.6 | 18.47 s | 31 | 9233 | 99.9 | 41225 | 12 MB |
