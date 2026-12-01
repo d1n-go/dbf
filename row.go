@@ -14,7 +14,8 @@ import (
 // A Row is valid only until the next call to Next: its methods then see the
 // next record, and slices returned by Raw are overwritten. Field positions are
 // indexes into Fields; FieldIndex looks one up by name. An index out of range
-// panics.
+// gives ErrFieldIndex (Raw returns nil and IsNull false), and methods of the
+// zero Row give ErrReadBeforeNext.
 //
 // Typed accessors return ErrNull, unwrapped, for a VFP null and for a blank
 // value (spaces or NULs, '?' in a logical field, an all-zero VFP datetime or
@@ -38,14 +39,29 @@ func (r *Reader) Row() (Row, error) {
 	return Row{r: r, rec: r.buf}, nil
 }
 
-// Deleted reports whether the record is marked as deleted.
-func (row Row) Deleted() bool {
-	return row.rec[0] == 0x2A
+// check reports a zero Row or a field index out of range.
+func (row Row) check(i int) error {
+	if row.r == nil {
+		return ErrReadBeforeNext
+	}
+	if i < 0 || i >= len(row.r.fields) {
+		return fmt.Errorf("%w: %d not in [0, %d)", ErrFieldIndex, i, len(row.r.fields))
+	}
+	return nil
 }
 
-// Raw returns the bytes stored for field i, without decoding or trimming.
-// The slice aliases the reader's buffer and must not be modified.
+// Deleted reports whether the record is marked as deleted.
+func (row Row) Deleted() bool {
+	return len(row.rec) > 0 && row.rec[0] == 0x2A
+}
+
+// Raw returns the bytes stored for field i, without decoding or trimming,
+// or nil for an invalid index. The slice aliases the reader's buffer and
+// must not be modified.
 func (row Row) Raw(i int) []byte {
+	if row.check(i) != nil {
+		return nil
+	}
 	start := row.r.offsets[i]
 	return row.rec[start : start+int(row.r.fields[i].Length)]
 }
@@ -53,12 +69,18 @@ func (row Row) Raw(i int) []byte {
 // IsNull reports whether field i holds a VFP null. Fields of other formats
 // are never null; see ErrNull for blank values.
 func (row Row) IsNull(i int) bool {
+	if row.check(i) != nil {
+		return false
+	}
 	_, null, err := row.r.fieldData(row.rec, i)
 	return err == nil && null
 }
 
 // String returns field i decoded as in Record.Data: "" for a null value.
 func (row Row) String(i int) (string, error) {
+	if err := row.check(i); err != nil {
+		return "", err
+	}
 	b, err := row.AppendString(row.r.scratch[:0], i)
 	row.r.scratch = b[:0]
 	if err != nil {
@@ -70,6 +92,9 @@ func (row Row) String(i int) (string, error) {
 // AppendString appends field i, decoded as in Record.Data, to dst. It does not
 // allocate when dst has enough capacity.
 func (row Row) AppendString(dst []byte, i int) ([]byte, error) {
+	if err := row.check(i); err != nil {
+		return dst, err
+	}
 	data, null, err := row.r.fieldData(row.rec, i)
 	if err != nil || null {
 		return dst, err
@@ -84,6 +109,9 @@ func (row Row) AppendString(dst []byte, i int) ([]byte, error) {
 
 // value returns field i's data, or ErrNull for a VFP null.
 func (row Row) value(i int) (*Field, []byte, error) {
+	if err := row.check(i); err != nil {
+		return nil, nil, err
+	}
 	data, null, err := row.r.fieldData(row.rec, i)
 	if err != nil {
 		return nil, nil, err

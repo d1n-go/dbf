@@ -38,6 +38,9 @@ var ErrScan = errors.New("cannot scan into struct")
 // once per Reader and cached, so scanning costs little more than calling the
 // accessors directly.
 func (row Row) Scan(dst any) error {
+	if row.r == nil {
+		return ErrReadBeforeNext
+	}
 	v := reflect.ValueOf(dst)
 	if v.Kind() != reflect.Pointer || v.IsNil() || v.Elem().Kind() != reflect.Struct {
 		return fmt.Errorf("%w: need a non-nil pointer to a struct, got %T", ErrScan, dst)

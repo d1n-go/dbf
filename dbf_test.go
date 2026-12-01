@@ -10,7 +10,9 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -658,12 +660,14 @@ func FuzzNew(f *testing.F) {
 		if maxFields := (int(r.headerBytesNumber) - 33) / 32; r.FieldsCount() > maxFields {
 			t.Fatalf("%d fields do not fit in %d-byte header", r.FieldsCount(), r.headerBytesNumber)
 		}
+		scanType := fuzzScanType(r.Fields())
 		count := 0
 		for r.Next() {
 			row, err := r.Row()
 			if err != nil {
 				t.Fatalf("Row() after successful Next() = %v", err)
 			}
+			_ = row.Scan(reflect.New(scanType).Interface())
 			values := make([]string, r.FieldsCount())
 			errs := make([]error, r.FieldsCount())
 			for i := range values {
@@ -1967,4 +1971,23 @@ func TestDBase7Rejected(t *testing.T) {
 	if _, err := New(bytes.NewReader(data)); err != nil {
 		t.Errorf("New() of a 0x04 table with 32-byte descriptors = %v", err)
 	}
+}
+
+// fuzzScanType builds a struct with one field per table field, tagged with
+// its name, cycling through every Go type Row.Scan supports.
+func fuzzScanType(fields []Field) reflect.Type {
+	types := []reflect.Type{
+		reflect.TypeFor[string](), reflect.TypeFor[int64](), reflect.TypeFor[*float64](),
+		reflect.TypeFor[bool](), reflect.TypeFor[time.Time](), reflect.TypeFor[[]byte](),
+		reflect.TypeFor[uint8](), reflect.TypeFor[*string](), reflect.TypeFor[float32](),
+	}
+	sfs := make([]reflect.StructField, len(fields))
+	for i, f := range fields {
+		sfs[i] = reflect.StructField{
+			Name: "F" + strconv.Itoa(i),
+			Type: types[i%len(types)],
+			Tag:  reflect.StructTag(`dbf:"` + strconv.Quote(f.Name)[1:len(strconv.Quote(f.Name))-1] + `"`),
+		}
+	}
+	return reflect.StructOf(sfs)
 }
