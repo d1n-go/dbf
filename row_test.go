@@ -238,7 +238,7 @@ func TestRowTypedDBase(t *testing.T) {
 		func() error { _, err := row.Bool(ok); return err },
 		func() error { _, err := row.Int64(note); return err },
 	} {
-		if err := check(); err != ErrNull {
+		if err := check(); err != ErrNull { //nolint:errorlint // ErrNull is documented as unwrapped
 			t.Errorf("blank value error = %v, want ErrNull", err)
 		}
 	}
@@ -299,7 +299,7 @@ func TestRowTypedVFP(t *testing.T) {
 		func() error { _, err := row.Time(ts); return err },
 		func() error { _, err := row.Int64(memo); return err },
 	} {
-		if err := check(); err != ErrNull {
+		if err := check(); err != ErrNull { //nolint:errorlint // ErrNull is documented as unwrapped
 			t.Errorf("null value error = %v, want ErrNull", err)
 		}
 	}

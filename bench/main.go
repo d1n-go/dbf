@@ -43,9 +43,6 @@ var libs = []library{
 	{"dbase", "valentin-kaiser/go-dbase", runDbase},
 }
 
-// sink keeps results observable so the compiler cannot drop the work.
-var sink int
-
 type result struct {
 	recs                  int
 	seconds               float64
@@ -142,7 +139,7 @@ func runAll(path string, runs int) {
 	fmt.Println("| library | time | MB/s | ns/rec | allocs/rec | B/rec | max RSS |")
 	fmt.Println("|---|---|---|---|---|---|---|")
 	for _, l := range libs {
-		var rs []result
+		rs := make([]result, 0, runs)
 		for range runs {
 			var out bytes.Buffer
 			cmd := exec.Command(exe, "-lib", l.name, "-f", path)

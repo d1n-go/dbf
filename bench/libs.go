@@ -16,14 +16,12 @@ import (
 // Each adapter reads every record and decodes every field the way the
 // library is normally used. The test table is CP866.
 
-func runD1N(path string) (int, any, error) {
+func runD1N(path string) (n int, first any, err error) {
 	r, err := dbf.NewFromFile(path)
 	if err != nil {
 		return 0, nil, err
 	}
-	defer r.Close()
-	n := 0
-	var first any
+	defer func() { _ = r.Close() }() // read-only: nothing to lose
 	for r.Next() {
 		rec, err := r.Read()
 		if err != nil {
@@ -32,18 +30,17 @@ func runD1N(path string) (int, any, error) {
 		if n == 0 {
 			first = rec.Data
 		}
-		sink += len(rec.Data)
 		n++
 	}
 	return n, first, r.Err()
 }
 
-func runD1NAll(path string) (int, any, error) {
+func runD1NAll(path string) (n int, first any, err error) {
 	r, err := dbf.NewFromFile(path)
 	if err != nil {
 		return 0, nil, err
 	}
-	defer r.Close()
+	defer func() { _ = r.Close() }() // read-only: nothing to lose
 	recs, err := r.ReadAll()
 	if err != nil || len(recs) == 0 {
 		return len(recs), nil, err
@@ -52,14 +49,12 @@ func runD1NAll(path string) (int, any, error) {
 }
 
 // runD1NRowString decodes every field into its own string, without a map.
-func runD1NRowString(path string) (int, any, error) {
+func runD1NRowString(path string) (n int, first any, err error) {
 	r, err := dbf.NewFromFile(path)
 	if err != nil {
 		return 0, nil, err
 	}
-	defer r.Close()
-	n := 0
-	var first any
+	defer func() { _ = r.Close() }() // read-only: nothing to lose
 	values := make([]string, r.FieldsCount())
 	for r.Next() {
 		row, err := r.Row()
@@ -74,21 +69,18 @@ func runD1NRowString(path string) (int, any, error) {
 		if n == 0 {
 			first = slices.Clone(values)
 		}
-		sink += len(values)
 		n++
 	}
 	return n, first, r.Err()
 }
 
 // runD1NRowAppend decodes every field into one reused buffer, as a CSV writer would.
-func runD1NRowAppend(path string) (int, any, error) {
+func runD1NRowAppend(path string) (n int, first any, err error) {
 	r, err := dbf.NewFromFile(path)
 	if err != nil {
 		return 0, nil, err
 	}
-	defer r.Close()
-	n := 0
-	var first any
+	defer func() { _ = r.Close() }() // read-only: nothing to lose
 	var buf []byte
 	for r.Next() {
 		row, err := r.Row()
@@ -105,22 +97,19 @@ func runD1NRowAppend(path string) (int, any, error) {
 		if n == 0 {
 			first = string(buf)
 		}
-		sink += len(buf)
 		n++
 	}
 	return n, first, r.Err()
 }
 
 // runD1NRowTyped converts every field to a Go type, like go-foxpro-dbf and go-dbase.
-func runD1NRowTyped(path string) (int, any, error) {
+func runD1NRowTyped(path string) (n int, first any, err error) {
 	r, err := dbf.NewFromFile(path)
 	if err != nil {
 		return 0, nil, err
 	}
-	defer r.Close()
+	defer func() { _ = r.Close() }() // read-only: nothing to lose
 	fields := r.Fields()
-	n := 0
-	var first any
 	values := make([]any, len(fields))
 	for r.Next() {
 		row, err := r.Row()
@@ -133,7 +122,6 @@ func runD1NRowTyped(path string) (int, any, error) {
 		if n == 0 {
 			first = slices.Clone(values)
 		}
-		sink += len(values)
 		n++
 	}
 	return n, first, r.Err()
@@ -141,16 +129,16 @@ func runD1NRowTyped(path string) (int, any, error) {
 
 // runD1NParallel decodes every field with ReadParallel on GOMAXPROCS workers,
 // each appending into its own buffer.
-func runD1NParallel(path string) (int, any, error) {
+func runD1NParallel(path string) (n int, first any, err error) {
 	r, err := dbf.NewFromFile(path)
 	if err != nil {
 		return 0, nil, err
 	}
-	defer r.Close()
+	defer func() { _ = r.Close() }() // read-only: nothing to lose
 	workers := runtime.GOMAXPROCS(0)
 	bufs := make([][]byte, workers)
 	counts := make([]int, workers)
-	var first atomic.Value
+	var firstRow atomic.Value
 	err = r.ReadParallel(workers, func(w int, row dbf.Row) error {
 		buf := bufs[w][:0]
 		for i := range r.FieldsCount() {
@@ -161,26 +149,25 @@ func runD1NParallel(path string) (int, any, error) {
 			buf = append(buf, '|')
 		}
 		if w == 0 && counts[0] == 0 {
-			first.Store(string(buf))
+			firstRow.Store(string(buf))
 		}
 		bufs[w] = buf
 		counts[w]++
 		return nil
 	})
-	n := 0
 	for _, c := range counts {
 		n += c
 	}
-	return n, first.Load(), err
+	return n, firstRow.Load(), err
 }
 
 // runD1NParallelTyped converts every field to a Go type on GOMAXPROCS workers.
-func runD1NParallelTyped(path string) (int, any, error) {
+func runD1NParallelTyped(path string) (n int, first any, err error) {
 	r, err := dbf.NewFromFile(path)
 	if err != nil {
 		return 0, nil, err
 	}
-	defer r.Close()
+	defer func() { _ = r.Close() }() // read-only: nothing to lose
 	fields := r.Fields()
 	workers := runtime.GOMAXPROCS(0)
 	values := make([][]any, workers)
@@ -188,22 +175,21 @@ func runD1NParallelTyped(path string) (int, any, error) {
 		values[w] = make([]any, len(fields))
 	}
 	counts := make([]int, workers)
-	var first atomic.Value
+	var firstRow atomic.Value
 	err = r.ReadParallel(workers, func(w int, row dbf.Row) error {
 		if err := typedValues(row, fields, values[w]); err != nil {
 			return err
 		}
 		if w == 0 && counts[0] == 0 {
-			first.Store(slices.Clone(values[w]))
+			firstRow.Store(slices.Clone(values[w]))
 		}
 		counts[w]++
 		return nil
 	})
-	n := 0
 	for _, c := range counts {
 		n += c
 	}
-	return n, first.Load(), err
+	return n, firstRow.Load(), err
 }
 
 // typedValues converts every field of row to a Go value, boxed into values.
@@ -234,17 +220,15 @@ type cp866 struct{}
 
 func (cp866) Decode(in []byte) ([]byte, error) { return charmap.CodePage866.NewDecoder().Bytes(in) }
 
-func runFox(path string) (int, any, error) {
+func runFox(path string) (n int, first any, err error) {
 	// go-foxpro-dbf accepts only VFP 0x30/0x31 by default
 	fox.SetValidFileVersionFunc(func(byte) error { return nil })
 	db, err := fox.OpenFile(path, cp866{})
 	if err != nil {
 		return 0, nil, err
 	}
-	defer db.Close()
-	n := 0
-	var first any
-	for i := uint32(0); i < db.NumRecords(); i++ {
+	defer func() { _ = db.Close() }() // read-only: nothing to lose
+	for i := range db.NumRecords() {
 		rec, err := db.RecordAt(i)
 		if err != nil {
 			return n, nil, err
@@ -253,31 +237,27 @@ func runFox(path string) (int, any, error) {
 		if n == 0 {
 			first = v
 		}
-		sink += len(v)
 		n++
 	}
 	return n, first, nil
 }
 
-func runLB(path string) (int, any, error) {
+func runLB(path string) (n int, first any, err error) {
 	t, err := lb.NewFromFile(path, "cp866")
 	if err != nil {
 		return 0, nil, err
 	}
-	n := 0
-	var first any
-	for i := 0; i < t.NumberOfRecords(); i++ {
+	for i := range t.NumberOfRecords() {
 		v := t.GetRowAsSlice(i)
 		if n == 0 {
 			first = v
 		}
-		sink += len(v)
 		n++
 	}
 	return n, first, nil
 }
 
-func runDbase(path string) (int, any, error) {
+func runDbase(path string) (n int, first any, err error) {
 	t, err := dbase.OpenTable(&dbase.Config{
 		Filename:   path,
 		Converter:  dbase.NewDefaultConverter(charmap.CodePage866),
@@ -288,9 +268,7 @@ func runDbase(path string) (int, any, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	defer t.Close()
-	n := 0
-	var first any
+	defer func() { _ = t.Close() }() // read-only: nothing to lose
 	for !t.EOF() {
 		row, err := t.Next()
 		if err != nil {
@@ -300,7 +278,6 @@ func runDbase(path string) (int, any, error) {
 		if n == 0 {
 			first = v
 		}
-		sink += len(v)
 		n++
 	}
 	return n, first, nil
