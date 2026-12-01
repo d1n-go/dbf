@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -62,7 +63,7 @@ func TestChunkedReading(t *testing.T) {
 	data := numberedDBF(1000)
 	recordSize := 1 + 8 + 12
 	for _, size := range []int{1, recordSize, recordSize + 1, 7 * recordSize, 1 << 20} {
-		t.Run(fmt.Sprint(size), func(t *testing.T) {
+		t.Run(strconv.Itoa(size), func(t *testing.T) {
 			r, err := New(bytes.NewReader(data), WithBufferSize(size))
 			if err != nil {
 				t.Fatalf("New() failed: %v", err)
@@ -150,7 +151,9 @@ func TestSeekRecordWithOffset(t *testing.T) {
 	// the table starts after a prefix in the input
 	prefix := []byte("garbage!")
 	br := bytes.NewReader(append(prefix, numberedDBF(10)...))
-	br.Seek(int64(len(prefix)), io.SeekStart)
+	if _, err := br.Seek(int64(len(prefix)), io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
 	r, err := New(br)
 	if err != nil {
 		t.Fatalf("New() failed: %v", err)
@@ -275,8 +278,11 @@ func TestReadParallel(t *testing.T) {
 				return err
 			}
 			name, err := row.String(1)
-			if want := fmt.Sprintf("Имя%d", id); err != nil || name != want {
-				return fmt.Errorf("record %d NAME = %q, %v", id, name, err)
+			if err != nil {
+				return err
+			}
+			if want := fmt.Sprintf("Имя%d", id); name != want {
+				return fmt.Errorf("record %d NAME = %q, want %q", id, name, want)
 			}
 			perWorker[w] = append(perWorker[w], id)
 			return nil
@@ -342,7 +348,11 @@ func TestRangeOnFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer r.Close()
+	t.Cleanup(func() {
+		if err := r.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	var mu sync.Mutex
 	var all []int64
 	err = r.ReadParallel(3, func(_ int, row Row) error {

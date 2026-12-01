@@ -36,8 +36,20 @@ func generate(path string, n int) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
 	w := bufio.NewWriterSize(f, 1<<20)
+	if err := writeTable(w, n); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := w.Flush(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+// writeTable writes the table header and n records to w.
+func writeTable(w *bufio.Writer, n int) error {
 
 	recSize := 1
 	for _, x := range genFields {
@@ -64,7 +76,7 @@ func generate(path string, n int) error {
 	enc := charmap.CodePage866.NewEncoder()
 	rnd := rand.New(rand.NewSource(1))
 	rec := make([]byte, recSize)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		for j := range rec {
 			rec[j] = ' '
 		}
@@ -87,6 +99,7 @@ func generate(path string, n int) error {
 						s += " " + genWords[rnd.Intn(len(genWords))]
 					}
 				}
+				var err error
 				if s, err = enc.String(s); err != nil {
 					return err
 				}
@@ -104,5 +117,5 @@ func generate(path string, n int) error {
 		w.Write(rec)
 	}
 	w.WriteByte(0x1A)
-	return w.Flush()
+	return nil
 }

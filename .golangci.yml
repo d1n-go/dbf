@@ -1,0 +1,49 @@
+version: "2"
+
+linters:
+  exclusions:
+    paths:
+      - cmd # local scratch tool, not in the repository
+  enable:
+    - copyloopvar
+    - errorlint
+    - gocritic
+    - godot
+    - intrange
+    - misspell
+    - nolintlint
+    - perfsprint
+    - prealloc
+    - revive
+    - unconvert
+    - unparam
+    - usestdlibvars
+  settings:
+    errcheck:
+      exclude-functions:
+        # bufio.Writer errors are sticky and reported by Flush
+        - (*bufio.Writer).Write
+        - (*bufio.Writer).WriteByte
+        - (*bufio.Writer).WriteString
+    gocritic:
+      enabled-tags: [diagnostic, style, performance]
+    revive:
+      rules:
+        - name: exported
+        - name: var-naming
+        - name: receiver-naming
+        - name: error-strings
+        - name: error-naming
+        - name: indent-error-flow
+        - name: unused-parameter
+        - name: unexported-return
+        - name: increment-decrement
+        - name: empty-block
+        - name: superfluous-else
+        - name: early-return
+        - name: if-return
+
+formatters:
+  enable:
+    - gofmt
+    - goimports

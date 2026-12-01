@@ -20,7 +20,7 @@ import (
 	"golang.org/x/text/transform"
 )
 
-// createMinimalDBF creates a minimal valid DBF file for testing
+// createMinimalDBF creates a minimal valid DBF file for testing.
 func createMinimalDBF() []byte {
 	buf := new(bytes.Buffer)
 
@@ -31,13 +31,13 @@ func createMinimalDBF() []byte {
 	buf.WriteByte(15)   // day
 
 	// number of records (4 bytes, little-endian)
-	binary.Write(buf, binary.LittleEndian, uint32(2))
+	writeLE(buf, uint32(2))
 
 	// header size (2 bytes) - 32 (header) + 32 (field) + 1 (terminator)
-	binary.Write(buf, binary.LittleEndian, uint16(32+32+1))
+	writeLE(buf, uint16(32+32+1))
 
 	// record size (2 bytes) - 1 (deletion flag) + 10 (NAME field)
-	binary.Write(buf, binary.LittleEndian, uint16(11))
+	writeLE(buf, uint16(11))
 
 	// reserved (20 bytes)
 	buf.Write(make([]byte, 20))
@@ -68,7 +68,7 @@ func createMinimalDBF() []byte {
 	return buf.Bytes()
 }
 
-// createDBFWithMultipleFields creates a DBF with multiple field types
+// createDBFWithMultipleFields creates a DBF with multiple field types.
 func createDBFWithMultipleFields() []byte {
 	buf := new(bytes.Buffer)
 
@@ -78,9 +78,9 @@ func createDBFWithMultipleFields() []byte {
 	buf.WriteByte(6)   // june
 	buf.WriteByte(15)
 
-	binary.Write(buf, binary.LittleEndian, uint32(1))         // 1 record
-	binary.Write(buf, binary.LittleEndian, uint16(32+32*3+1)) // 3 fields
-	binary.Write(buf, binary.LittleEndian, uint16(1+10+3+8))  // record size
+	writeLE(buf, uint32(1))         // 1 record
+	writeLE(buf, uint16(32+32*3+1)) // 3 fields
+	writeLE(buf, uint16(1+10+3+8))  // record size
 
 	// reserved bytes (20 total) - add LDID for autodetect
 	reserved := make([]byte, 20)
@@ -457,9 +457,9 @@ func TestEncodingAutodetection(t *testing.T) {
 	buf.WriteByte(1)   // january
 	buf.WriteByte(15)
 
-	binary.Write(buf, binary.LittleEndian, uint32(0))       // 0 records
-	binary.Write(buf, binary.LittleEndian, uint16(32+32+1)) // 1 field
-	binary.Write(buf, binary.LittleEndian, uint16(11))      // record size
+	writeLE(buf, uint32(0))       // 0 records
+	writeLE(buf, uint16(32+32+1)) // 1 field
+	writeLE(buf, uint16(11))      // record size
 
 	// reserved bytes (20 total)
 	reserved := make([]byte, 20)
@@ -504,9 +504,9 @@ func TestEncodingAutodetectionFails(t *testing.T) {
 	buf.WriteByte(1)
 	buf.WriteByte(15)
 
-	binary.Write(buf, binary.LittleEndian, uint32(0))
-	binary.Write(buf, binary.LittleEndian, uint16(32+32+1))
-	binary.Write(buf, binary.LittleEndian, uint16(11))
+	writeLE(buf, uint32(0))
+	writeLE(buf, uint16(32+32+1))
+	writeLE(buf, uint16(11))
 
 	// reserved bytes with unknown LDID
 	reserved := make([]byte, 20)
@@ -536,22 +536,23 @@ func TestEncodingAutodetectionFails(t *testing.T) {
 	}
 }
 
-// writeHeader writes a 32-byte dBase III header with CP866 LDID.
-func writeHeader(buf *bytes.Buffer, records uint32, headerSize, recordSize uint16) {
+// writeHeader writes a 32-byte dBase III header with CP866 LDID and no records.
+func writeHeader(buf *bytes.Buffer, headerSize, recordSize uint16) {
 	buf.WriteByte(0x03)
 	buf.Write([]byte{124, 1, 15})
-	binary.Write(buf, binary.LittleEndian, records)
-	binary.Write(buf, binary.LittleEndian, headerSize)
-	binary.Write(buf, binary.LittleEndian, recordSize)
+	writeLE(buf, uint32(0))
+	writeLE(buf, headerSize)
+	writeLE(buf, recordSize)
 	reserved := make([]byte, 20)
 	reserved[17] = 0x26
 	buf.Write(reserved)
 }
 
-// writeCharField writes a 32-byte descriptor for a C field.
-func writeCharField(buf *bytes.Buffer, name string, length byte) {
+// writeNameField writes a 32-byte descriptor for a C(10) field called NAME.
+func writeNameField(buf *bytes.Buffer) {
+	const length = 10
 	b := make([]byte, 32)
-	copy(b, name)
+	copy(b, "NAME")
 	b[11] = 'C'
 	b[16] = length
 	buf.Write(b)
@@ -559,8 +560,8 @@ func writeCharField(buf *bytes.Buffer, name string, length byte) {
 
 func TestInvalidTerminator(t *testing.T) {
 	buf := new(bytes.Buffer)
-	writeHeader(buf, 0, 32+32+1, 1+10)
-	writeCharField(buf, "NAME", 10)
+	writeHeader(buf, 32+32+1, 1+10)
+	writeNameField(buf)
 	buf.WriteByte(0xFF) // should be 0x0D
 
 	_, err := New(bytes.NewReader(buf.Bytes()))
@@ -571,8 +572,8 @@ func TestInvalidTerminator(t *testing.T) {
 
 func TestHeaderTooSmallForTerminator(t *testing.T) {
 	buf := new(bytes.Buffer)
-	writeHeader(buf, 0, 32, 1+10)
-	writeCharField(buf, "NAME", 10)
+	writeHeader(buf, 32, 1+10)
+	writeNameField(buf)
 	buf.WriteByte(0x0D)
 
 	_, err := New(bytes.NewReader(buf.Bytes()))
@@ -584,8 +585,8 @@ func TestHeaderTooSmallForTerminator(t *testing.T) {
 func TestFieldDescriptorExceedsHeader(t *testing.T) {
 	// header declares room for one descriptor without the terminator
 	buf := new(bytes.Buffer)
-	writeHeader(buf, 0, 32+32, 1+10)
-	writeCharField(buf, "NAME", 10)
+	writeHeader(buf, 32+32, 1+10)
+	writeNameField(buf)
 	buf.WriteByte(0x0D)
 
 	_, err := New(bytes.NewReader(buf.Bytes()))
@@ -597,7 +598,7 @@ func TestFieldDescriptorExceedsHeader(t *testing.T) {
 func TestZeroLengthFieldsOutsideHeader(t *testing.T) {
 	// 2048 zero-length descriptors after a header that declares no fields
 	buf := new(bytes.Buffer)
-	writeHeader(buf, 0, 33, 1)
+	writeHeader(buf, 33, 1)
 	buf.Write(make([]byte, 2048*32))
 	buf.WriteByte(0x0D)
 
@@ -626,9 +627,9 @@ func TestNewDoesNotReadPastHeader(t *testing.T) {
 	// a stream of descriptors without a terminator must not be consumed to EOF
 	const headerSize = 32 + 32 + 1
 	buf := new(bytes.Buffer)
-	writeHeader(buf, 0, headerSize, 1+10)
+	writeHeader(buf, headerSize, 1+10)
 	for buf.Len() < 1<<20 {
-		writeCharField(buf, "NAME", 10)
+		writeNameField(buf)
 	}
 
 	cr := &countingReader{r: bytes.NewReader(buf.Bytes())}
@@ -653,7 +654,7 @@ func FuzzNew(f *testing.F) {
 		if err != nil {
 			return
 		}
-		if max := (int(r.headerBytesNumber) - 33) / 32; r.FieldsCount() > max {
+		if maxFields := (int(r.headerBytesNumber) - 33) / 32; r.FieldsCount() > maxFields {
 			t.Fatalf("%d fields do not fit in %d-byte header", r.FieldsCount(), r.headerBytesNumber)
 		}
 		count := 0
@@ -667,10 +668,10 @@ func FuzzNew(f *testing.F) {
 			for i := range values {
 				row.Raw(i)
 				row.IsNull(i)
-				row.Int64(i)
-				row.Float64(i)
-				row.Bool(i)
-				row.Time(i)
+				_, _ = row.Int64(i)
+				_, _ = row.Float64(i)
+				_, _ = row.Bool(i)
+				_, _ = row.Time(i)
 				values[i], errs[i] = row.String(i)
 			}
 			record, err := r.Read()
@@ -791,9 +792,9 @@ func TestZeroRecords(t *testing.T) {
 	buf.WriteByte(1)
 	buf.WriteByte(15)
 
-	binary.Write(buf, binary.LittleEndian, uint32(0)) // 0 records
-	binary.Write(buf, binary.LittleEndian, uint16(32+32+1))
-	binary.Write(buf, binary.LittleEndian, uint16(11))
+	writeLE(buf, uint32(0)) // 0 records
+	writeLE(buf, uint16(32+32+1))
+	writeLE(buf, uint16(11))
 	buf.Write(make([]byte, 20))
 
 	// field descriptor
@@ -829,10 +830,10 @@ func TestZeroRecords(t *testing.T) {
 func TestInvalidHeaderSize(t *testing.T) {
 	buf := new(bytes.Buffer)
 	buf.WriteByte(0x03)
-	buf.Write(make([]byte, 3))                         // date
-	buf.Write(make([]byte, 4))                         // record count
-	binary.Write(buf, binary.LittleEndian, uint16(10)) // header < 32 (metadataLength)
-	binary.Write(buf, binary.LittleEndian, uint16(11)) // record size
+	buf.Write(make([]byte, 3)) // date
+	buf.Write(make([]byte, 4)) // record count
+	writeLE(buf, uint16(10))   // header < 32 (metadataLength)
+	writeLE(buf, uint16(11))   // record size
 	buf.Write(make([]byte, 20))
 
 	_, err := New(bytes.NewReader(buf.Bytes()), WithCP866())
@@ -845,9 +846,9 @@ func TestZeroRecordSize(t *testing.T) {
 	buf := new(bytes.Buffer)
 	buf.WriteByte(0x03)
 	buf.Write(make([]byte, 3))
-	binary.Write(buf, binary.LittleEndian, uint32(1))
-	binary.Write(buf, binary.LittleEndian, uint16(32+32+1))
-	binary.Write(buf, binary.LittleEndian, uint16(0)) // record size = 0
+	writeLE(buf, uint32(1))
+	writeLE(buf, uint16(32+32+1))
+	writeLE(buf, uint16(0)) // record size = 0
 	buf.Write(make([]byte, 20))
 
 	_, err := New(bytes.NewReader(buf.Bytes()), WithCP866())
@@ -864,9 +865,9 @@ func TestFieldExceedsRecordBounds(t *testing.T) {
 	buf.WriteByte(1)
 	buf.WriteByte(15)
 
-	binary.Write(buf, binary.LittleEndian, uint32(1))       // 1 record
-	binary.Write(buf, binary.LittleEndian, uint16(32+32+1)) // 1 field
-	binary.Write(buf, binary.LittleEndian, uint16(5))       // record size = 5 (too small for 1+10)
+	writeLE(buf, uint32(1))       // 1 record
+	writeLE(buf, uint16(32+32+1)) // 1 field
+	writeLE(buf, uint16(5))       // record size = 5 (too small for 1+10)
 	buf.Write(make([]byte, 20))
 
 	// field with length=10, but record size declares only 5 bytes total
@@ -956,9 +957,9 @@ func createVFPDBFWithLongCharField(fieldLen uint16) []byte {
 	buf.WriteByte(1)
 	buf.WriteByte(1)
 
-	binary.Write(buf, binary.LittleEndian, uint32(1))          // 1 record
-	binary.Write(buf, binary.LittleEndian, uint16(32+32+1))    // 1 field
-	binary.Write(buf, binary.LittleEndian, uint16(1+fieldLen)) // deletion + field
+	writeLE(buf, uint32(1))       // 1 record
+	writeLE(buf, uint16(32+32+1)) // 1 field
+	writeLE(buf, 1+fieldLen)      // deletion + field
 
 	reserved := make([]byte, 20)
 	reserved[17] = 0x03 // CP1252
@@ -971,7 +972,7 @@ func createVFPDBFWithLongCharField(fieldLen uint16) []byte {
 	buf.WriteByte('C')
 	buf.Write(make([]byte, 4))
 	// VFP stores C length as little-endian uint16 across bytes 16-17
-	binary.Write(buf, binary.LittleEndian, fieldLen)
+	writeLE(buf, fieldLen)
 	buf.Write(make([]byte, 14))
 	buf.WriteByte(0x0D)
 
@@ -1023,9 +1024,9 @@ func TestHeaderPaddingSkip(t *testing.T) {
 	buf.WriteByte(15)
 
 	// declare a larger header than just fields+terminator (extra 10 bytes padding)
-	binary.Write(buf, binary.LittleEndian, uint32(1))
-	binary.Write(buf, binary.LittleEndian, uint16(32+32+1+10)) // 10 extra padding bytes
-	binary.Write(buf, binary.LittleEndian, uint16(1+5))        // deletion + 5-byte field
+	writeLE(buf, uint32(1))
+	writeLE(buf, uint16(32+32+1+10)) // 10 extra padding bytes
+	writeLE(buf, uint16(1+5))        // deletion + 5-byte field
 
 	reserved := make([]byte, 20)
 	reserved[17] = 0x26 // CP866
@@ -1071,9 +1072,9 @@ func TestStringFieldsCountWithPadding(t *testing.T) {
 		buf.WriteByte(124)
 		buf.WriteByte(1)
 		buf.WriteByte(15)
-		binary.Write(buf, binary.LittleEndian, uint32(0))
-		binary.Write(buf, binary.LittleEndian, uint16(32+32+1+padding))
-		binary.Write(buf, binary.LittleEndian, uint16(1+5))
+		writeLE(buf, uint32(0))
+		writeLE(buf, uint16(32+32+1+padding))
+		writeLE(buf, uint16(1+5))
 		reserved := make([]byte, 20)
 		reserved[17] = 0x26
 		buf.Write(reserved)
@@ -1133,9 +1134,9 @@ func createDBFWithLogicalAndFloat() []byte {
 	buf.WriteByte(15)
 
 	// 6 records, 3 fields: ACTIVE(L,1), SCORE(F,8), NOTE(M,10)
-	binary.Write(buf, binary.LittleEndian, uint32(6))
-	binary.Write(buf, binary.LittleEndian, uint16(32+32*3+1))
-	binary.Write(buf, binary.LittleEndian, uint16(1+1+8+10))
+	writeLE(buf, uint32(6))
+	writeLE(buf, uint16(32+32*3+1))
+	writeLE(buf, uint16(1+1+8+10))
 	buf.Write(make([]byte, 20))
 
 	writeField := func(name string, typ byte, length byte) {
@@ -1153,18 +1154,18 @@ func createDBFWithLogicalAndFloat() []byte {
 	writeField("NOTE", 'M', 10)
 	buf.WriteByte(0x0D)
 
-	writeRecord := func(flag byte, active string, score string, note string) {
-		buf.WriteByte(flag)
+	writeRecord := func(active, score, note string) {
+		buf.WriteByte(0x20)
 		buf.WriteString(active)
 		buf.WriteString(score)
 		buf.WriteString(note)
 	}
-	writeRecord(0x20, "T", "  3.14  ", "         1")
-	writeRecord(0x20, "t", "  2.71  ", "        42")
-	writeRecord(0x20, "Y", "  1.00  ", "          ")
-	writeRecord(0x20, "F", "  0.00  ", "          ")
-	writeRecord(0x20, "N", "  0.00  ", "          ")
-	writeRecord(0x20, " ", "  0.00  ", "          ") // unknown logical value
+	writeRecord("T", "  3.14  ", "         1")
+	writeRecord("t", "  2.71  ", "        42")
+	writeRecord("Y", "  1.00  ", "          ")
+	writeRecord("F", "  0.00  ", "          ")
+	writeRecord("N", "  0.00  ", "          ")
+	writeRecord(" ", "  0.00  ", "          ") // unknown logical value
 
 	return buf.Bytes()
 }
@@ -1308,7 +1309,7 @@ func TestErrAfterTruncation(t *testing.T) {
 			if !errors.Is(err, tt.wantErr) {
 				t.Errorf("Err() = %v, want wrapped %v", err, tt.wantErr)
 			}
-			if err == tt.wantErr {
+			if err == tt.wantErr { //nolint:errorlint // checks that the error is wrapped, not equal
 				t.Error("Err() must wrap the I/O error with context")
 			}
 			if _, err := r.Read(); err == nil {
@@ -1323,8 +1324,10 @@ func TestNextTwiceSkipsRecord(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New() failed: %v", err)
 	}
-	if !r.Next() || !r.Next() {
-		t.Fatal("Next() returned false")
+	for range 2 {
+		if !r.Next() {
+			t.Fatal("Next() returned false")
+		}
 	}
 	record, err := r.Read()
 	if err != nil {
@@ -1426,9 +1429,9 @@ func createLargeDBF(n int) []byte {
 	buf.WriteByte(1)
 	buf.WriteByte(1)
 
-	binary.Write(buf, binary.LittleEndian, uint32(n))
-	binary.Write(buf, binary.LittleEndian, uint16(32+32*3+1)) // 3 fields
-	binary.Write(buf, binary.LittleEndian, uint16(1+10+3+1))  // deletion + NAME + AGE + ACTIVE
+	writeLE(buf, uint32(n))
+	writeLE(buf, uint16(32+32*3+1)) // 3 fields
+	writeLE(buf, uint16(1+10+3+1))  // deletion + NAME + AGE + ACTIVE
 
 	reserved := make([]byte, 20)
 	reserved[17] = 0x26 // CP866
@@ -1449,7 +1452,7 @@ func createLargeDBF(n int) []byte {
 	writeField("ACTIVE", 'L', 1)
 	buf.WriteByte(0x0D)
 
-	for i := 0; i < n; i++ {
+	for range n {
 		buf.WriteByte(0x20)
 		buf.WriteString("Alice     ") // 10 bytes
 		buf.WriteString(" 25")        // 3 bytes
@@ -1459,12 +1462,12 @@ func createLargeDBF(n int) []byte {
 	return buf.Bytes()
 }
 
-// Benchmark tests
+// Benchmark tests.
 func BenchmarkNew(b *testing.B) {
 	data := createMinimalDBF()
 
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		reader := bytes.NewReader(data)
 		_, err := New(reader, WithCP866())
 		if err != nil {
@@ -1477,7 +1480,7 @@ func BenchmarkReadAll(b *testing.B) {
 	data := createLargeDBF(10_000)
 
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		reader := bytes.NewReader(data)
 		dbf, _ := New(reader, WithCP866())
 		_, err := dbf.ReadAll()
@@ -1491,7 +1494,7 @@ func BenchmarkNextRead(b *testing.B) {
 	data := createLargeDBF(10_000)
 
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		reader := bytes.NewReader(data)
 		dbf, _ := New(reader, WithCP866())
 		for dbf.Next() {
@@ -1520,9 +1523,9 @@ func buildDBF(fileType byte, fields []testField, records ...[]byte) []byte {
 	buf := new(bytes.Buffer)
 	buf.WriteByte(fileType)
 	buf.Write([]byte{124, 1, 15})
-	binary.Write(buf, binary.LittleEndian, uint32(len(records)))
-	binary.Write(buf, binary.LittleEndian, uint16(32+32*len(fields)+1))
-	binary.Write(buf, binary.LittleEndian, uint16(recordSize))
+	writeLE(buf, uint32(len(records)))
+	writeLE(buf, uint16(32+32*len(fields)+1))
+	writeLE(buf, uint16(recordSize))
 	reserved := make([]byte, 20)
 	reserved[17] = 0xC9
 	buf.Write(reserved)
@@ -1543,6 +1546,16 @@ func buildDBF(fileType byte, fields []testField, records ...[]byte) []byte {
 }
 
 func le32(v uint32) []byte { return binary.LittleEndian.AppendUint32(nil, v) }
+
+// writeLE writes v to buf in little-endian byte order.
+func writeLE[T uint16 | uint32](buf *bytes.Buffer, v T) {
+	switch v := any(v).(type) {
+	case uint16:
+		buf.Write(binary.LittleEndian.AppendUint16(nil, v))
+	case uint32:
+		buf.Write(binary.LittleEndian.AppendUint32(nil, v))
+	}
+}
 func le64(v uint64) []byte { return binary.LittleEndian.AppendUint64(nil, v) }
 
 func readAllData(t *testing.T, data []byte) []map[string]string {
@@ -1834,7 +1847,7 @@ var errBadByte = errors.New("bad byte")
 // failingTransformer copies its input but fails on 0xFF.
 type failingTransformer struct{ transform.NopResetter }
 
-func (failingTransformer) Transform(dst, src []byte, atEOF bool) (int, int, error) {
+func (failingTransformer) Transform(dst, src []byte, _ bool) (nDst, nSrc int, err error) {
 	if i := bytes.IndexByte(src, 0xFF); i >= 0 {
 		return 0, 0, errBadByte
 	}
