@@ -28,6 +28,7 @@ the library is normally used:
 | d1n-go/dbf | `Row.AppendString` into one buffer | bytes, as a CSV writer would |
 | d1n-go/dbf | `Row.Float64`/`Time`/`Bool`/`String` | typed, like go-foxpro-dbf and go-dbase |
 | d1n-go/dbf | `ReadParallel` on GOMAXPROCS workers | as `Row.AppendString` / `Row` typed |
+| d1n-go/dbf | `dbf.Scan[T]`, `Row.Scan` in `ReadParallel` | a struct with typed fields |
 | SebastiaanKlippert/go-foxpro-dbf | `RecordAt(i).FieldSlice()` | typed (`int64`, `float64`, `time.Time`), strings not trimmed |
 | LindsayBradford/go-dbf | `GetRowAsSlice(i)` (whole file in memory) | `[]string`, trimmed |
 | valentin-kaiser/go-dbase | `Next().Values()`, `TrimSpaces` | typed, trimmed |
@@ -86,3 +87,14 @@ parallel numbers as approximate.
 | SebastiaanKlippert/go-foxpro-dbf v1.2.0 | 4.79 s | 121 | 2395 | 39.3 | 1875 | 12 MB |
 | LindsayBradford/go-dbf v1.0.0-aplha.4 | 8.19 s | 71 | 4095 | 45.0 | 2571 | 1137 MB |
 | valentin-kaiser/go-dbase v1.14.6 | 17.94 s | 32 | 8972 | 99.9 | 41225 | 12 MB |
+
+### Scanning into structs
+
+Same run conditions; the other rows did not change.
+
+| library | time | MB/s | ns/rec | allocs/rec | B/rec | max RSS |
+|---|---|---|---|---|---|---|
+| d1n-go/dbf Scan into struct | 1.60 s | 362 | 802 | 7.0 | 389 | 12 MB |
+| d1n-go/dbf ReadParallel Scan into struct | 0.40 s | 1457 | 199 | 7.0 | 392 | 34 MB |
+
+The 7 allocations per record are the 7 decoded strings in the struct.

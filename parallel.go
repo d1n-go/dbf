@@ -88,6 +88,8 @@ func (r *Reader) Range(start, end int64) (*Reader, error) {
 		text:              r.text,
 		decoderMu:         r.decoderMu,
 		strict:            r.strict,
+		skipDeleted:       r.skipDeleted,
+		plans:             r.plans,
 		bufferSize:        r.bufferSize,
 		ra:                r.ra,
 		base:              r.base,
