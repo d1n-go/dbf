@@ -23,7 +23,8 @@ var ErrScan = errors.New("cannot scan into struct")
 //
 // Supported Go types, including named types based on them:
 //
-//   - string, []byte: the value as returned by Row.String
+//   - string, []byte: the value as returned by Row.String; for memo fields,
+//     the memo contents (Row.MemoString, Row.Memo)
 //   - bool: Row.Bool
 //   - int and uint types: Row.Int64, with an overflow check
 //   - float32, float64: Row.Float64
@@ -195,8 +196,20 @@ func setTime(row Row, column int, v reflect.Value) error {
 	return nil
 }
 
+// scanText returns field column as text: the contents of a memo field, or
+// the value as returned by Row.String; ErrNull for a VFP null.
+func (row Row) scanText(column int) (string, error) {
+	if row.r.isMemoField(&row.r.fields[column]) {
+		return row.MemoString(column)
+	}
+	if row.IsNull(column) {
+		return "", ErrNull
+	}
+	return row.String(column)
+}
+
 func setText(row Row, column int, v reflect.Value) error {
-	s, err := row.String(column)
+	s, err := row.scanText(column)
 	if err != nil {
 		return err
 	}
@@ -207,10 +220,7 @@ func setText(row Row, column int, v reflect.Value) error {
 }
 
 func setString(row Row, column int, v reflect.Value) error {
-	if row.IsNull(column) {
-		return ErrNull
-	}
-	s, err := row.String(column)
+	s, err := row.scanText(column)
 	if err != nil {
 		return err
 	}
@@ -219,6 +229,14 @@ func setString(row Row, column int, v reflect.Value) error {
 }
 
 func setBytes(row Row, column int, v reflect.Value) error {
+	if row.r.isMemoField(&row.r.fields[column]) {
+		b, err := row.Memo(column)
+		if err != nil {
+			return err
+		}
+		v.SetBytes(b)
+		return nil
+	}
 	if row.IsNull(column) {
 		return ErrNull
 	}

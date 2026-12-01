@@ -90,6 +90,7 @@ func (r *Reader) Range(start, end int64) (*Reader, error) {
 		strict:            r.strict,
 		skipDeleted:       r.skipDeleted,
 		plans:             r.plans,
+		memo:              r.memo,
 		bufferSize:        r.bufferSize,
 		ra:                r.ra,
 		base:              r.base,

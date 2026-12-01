@@ -17,6 +17,7 @@ A pure Go library for reading DBF (dBase, FoxPro, Visual FoxPro) files with supp
 - ✅ Fast: zero-allocation `Row` API with typed accessors ([benchmarks](bench/README.md))
 - ✅ Parallel reading and random access to records for files of any size
 - ✅ Go 1.23 iterators and scanning records into structs
+- ✅ Memo fields from `.fpt` (FoxPro, Visual FoxPro) and `.dbt` (dBase III, IV) files
 - ✅ Simple, idiomatic Go API
 - ✅ No external dependencies except `golang.org/x/text`
 
@@ -336,7 +337,7 @@ You can also specify any encoding manually using `WithEncoding()` or `WithDecode
 | F    | Float       | text as stored |
 | D    | Date        | `YYYYMMDD` |
 | L    | Logical     | `"true"`, `"false"` or `""` |
-| M, G, P | Memo, General, Picture | memo block number, e.g. `"12"`; `""` if empty (memo file contents are not read) |
+| M, G, P | Memo, General, Picture | memo block number, e.g. `"12"`; `""` if empty (see [Memo Fields](#memo-fields) for the contents) |
 | B    | Double (VFP) | e.g. `"3.14"`; in dBase files, a memo block number like M |
 | I    | Integer (VFP) | e.g. `"-42"` |
 | Y    | Currency (VFP) | four decimal places, e.g. `"12.3400"` |
@@ -357,9 +358,33 @@ date, _ := time.Parse("20060102", record.Data["BIRTHDATE"])
 
 ### Memo Fields
 
-Memo contents live in a separate `.DBT`/`.FPT` file, which this library does not read.
-For `M`, `G`, `P` (and `W`, or `B` in dBase files) fields `Record.Data` holds only the
-block number in that file, e.g. `"12"`, or `""` if the field is empty.
+Memo contents live in a separate file: `.fpt` for FoxPro and Visual FoxPro tables,
+`.dbt` for dBase III and IV. `NewFromFile` opens the memo file next to the table
+by itself (the extension may be in any case); with `New`, pass it with
+`WithMemo(file, size)`, as for `zip.NewReader`.
+
+Contents are read on demand, one `ReadAt` per value, so streaming the table stays
+sequential and fields you do not ask for cost nothing:
+
+```go
+notes := reader.FieldIndex("NOTES")
+for row := range reader.Rows() {
+    text, err := row.MemoString(notes) // M: decoded text; G, P, W, dBase B: raw bytes
+    if errors.Is(err, dbf.ErrNull) {
+        continue // empty memo field
+    }
+    if err != nil {
+        log.Fatal(err)
+    }
+    fmt.Println(text)
+}
+```
+
+`row.Memo(i)` and `row.AppendMemo(dst, i)` return the stored bytes. Scanning a memo
+field into a `string` or `[]byte` struct field reads its contents; into an integer
+field, its block number. Without a memo file these return `ErrNoMemo`; a damaged
+one gives `ErrInvalidMemo`. `Record.Data` holds only the block number, e.g. `"12"`.
+Memo reads are safe inside `ReadParallel`.
 
 ### Null Values
 
