@@ -36,6 +36,8 @@ var libs = []library{
 	{"d1n-row", "d1n-go/dbf Row.String", runD1NRowString},
 	{"d1n-append", "d1n-go/dbf Row.AppendString", runD1NRowAppend},
 	{"d1n-typed", "d1n-go/dbf Row typed", runD1NRowTyped},
+	{"d1n-par", "d1n-go/dbf ReadParallel AppendString", runD1NParallel},
+	{"d1n-par-typed", "d1n-go/dbf ReadParallel typed", runD1NParallelTyped},
 	{"fox", "SebastiaanKlippert/go-foxpro-dbf", runFox},
 	{"lb", "LindsayBradford/go-dbf", runLB},
 	{"dbase", "valentin-kaiser/go-dbase", runDbase},

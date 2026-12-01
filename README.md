@@ -15,6 +15,7 @@ A pure Go library for reading DBF (dBase, FoxPro, Visual FoxPro) files with supp
 - ✅ Support for multiple encodings (CP866, CP1251, CP1252, CP437, CP850, CP852)
 - ✅ Memory-efficient streaming for large files
 - ✅ Fast: zero-allocation `Row` API with typed accessors ([benchmarks](bench/README.md))
+- ✅ Parallel reading and random access to records for files of any size
 - ✅ Simple, idiomatic Go API
 - ✅ No external dependencies except `golang.org/x/text`
 
@@ -141,6 +142,47 @@ A `Row` is valid only until the next `Next()`; slices from `Raw` are overwritten
 
 Typed accessors return `dbf.ErrNull` for blank values and VFP nulls, and an error
 wrapping `ErrUnsupportedType` for a type they cannot convert.
+
+### Very Large Files: Parallel Reading
+
+Records have a fixed size, so a table can be split into ranges that are decoded
+in parallel. `ReadParallel` does this with one goroutine per CPU, reading each
+range sequentially with a bounded buffer, so memory stays constant however large
+the file is:
+
+```go
+reader, err := dbf.NewFromFile("huge.dbf")
+if err != nil {
+    log.Fatal(err)
+}
+defer reader.Close()
+
+workers := runtime.GOMAXPROCS(0)
+sums := make([]float64, workers) // per-worker state needs no locking
+sum := reader.FieldIndex("SUM")
+err = reader.ReadParallel(workers, func(w int, row dbf.Row) error {
+    v, err := row.Float64(sum)
+    if errors.Is(err, dbf.ErrNull) {
+        return nil
+    }
+    sums[w] += v
+    return err
+})
+```
+
+`fn` runs concurrently: records arrive in order within a worker, but not across
+workers. Reading stops at the first error.
+
+For control over the ranges, use `Split(n)` or `Range(start, end)`: each returns
+independent `*Reader`s with the usual `Next`/`Read`/`Row` API. `SeekRecord(i)`
+jumps to record `i`, and also clears a previous error so reading can continue
+after a record that failed to decode.
+
+Random access needs an input that implements `io.ReaderAt` and `io.Seeker`:
+`NewFromFile`, or `New` with an `*os.File`, `*bytes.Reader` or `*io.SectionReader`.
+Otherwise these methods return `ErrNoRandomAccess`.
+
+`Next` reads records in chunks of about 1 MiB; `WithBufferSize(n)` changes that.
 
 ### Auto-detect Encoding
 

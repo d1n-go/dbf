@@ -2,7 +2,9 @@ package main
 
 import (
 	"errors"
+	"runtime"
 	"slices"
+	"sync/atomic"
 
 	lb "github.com/LindsayBradford/go-dbf/godbf"
 	fox "github.com/SebastiaanKlippert/go-foxpro-dbf"
@@ -125,22 +127,8 @@ func runD1NRowTyped(path string) (int, any, error) {
 		if err != nil {
 			return n, nil, err
 		}
-		for i, f := range fields {
-			var v any
-			switch f.Type {
-			case 'N', 'F':
-				v, err = row.Float64(i)
-			case 'D':
-				v, err = row.Time(i)
-			case 'L':
-				v, err = row.Bool(i)
-			default:
-				v, err = row.String(i)
-			}
-			if err != nil && !errors.Is(err, dbf.ErrNull) {
-				return n, nil, err
-			}
-			values[i] = v
+		if err := typedValues(row, fields, values); err != nil {
+			return n, nil, err
 		}
 		if n == 0 {
 			first = slices.Clone(values)
@@ -149,6 +137,96 @@ func runD1NRowTyped(path string) (int, any, error) {
 		n++
 	}
 	return n, first, r.Err()
+}
+
+// runD1NParallel decodes every field with ReadParallel on GOMAXPROCS workers,
+// each appending into its own buffer.
+func runD1NParallel(path string) (int, any, error) {
+	r, err := dbf.NewFromFile(path)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer r.Close()
+	workers := runtime.GOMAXPROCS(0)
+	bufs := make([][]byte, workers)
+	counts := make([]int, workers)
+	var first atomic.Value
+	err = r.ReadParallel(workers, func(w int, row dbf.Row) error {
+		buf := bufs[w][:0]
+		for i := range r.FieldsCount() {
+			var err error
+			if buf, err = row.AppendString(buf, i); err != nil {
+				return err
+			}
+			buf = append(buf, '|')
+		}
+		if w == 0 && counts[0] == 0 {
+			first.Store(string(buf))
+		}
+		bufs[w] = buf
+		counts[w]++
+		return nil
+	})
+	n := 0
+	for _, c := range counts {
+		n += c
+	}
+	return n, first.Load(), err
+}
+
+// runD1NParallelTyped converts every field to a Go type on GOMAXPROCS workers.
+func runD1NParallelTyped(path string) (int, any, error) {
+	r, err := dbf.NewFromFile(path)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer r.Close()
+	fields := r.Fields()
+	workers := runtime.GOMAXPROCS(0)
+	values := make([][]any, workers)
+	for w := range values {
+		values[w] = make([]any, len(fields))
+	}
+	counts := make([]int, workers)
+	var first atomic.Value
+	err = r.ReadParallel(workers, func(w int, row dbf.Row) error {
+		if err := typedValues(row, fields, values[w]); err != nil {
+			return err
+		}
+		if w == 0 && counts[0] == 0 {
+			first.Store(slices.Clone(values[w]))
+		}
+		counts[w]++
+		return nil
+	})
+	n := 0
+	for _, c := range counts {
+		n += c
+	}
+	return n, first.Load(), err
+}
+
+// typedValues converts every field of row to a Go value, boxed into values.
+func typedValues(row dbf.Row, fields []dbf.Field, values []any) error {
+	for i, f := range fields {
+		var v any
+		var err error
+		switch f.Type {
+		case 'N', 'F':
+			v, err = row.Float64(i)
+		case 'D':
+			v, err = row.Time(i)
+		case 'L':
+			v, err = row.Bool(i)
+		default:
+			v, err = row.String(i)
+		}
+		if err != nil && !errors.Is(err, dbf.ErrNull) {
+			return err
+		}
+		values[i] = v
+	}
+	return nil
 }
 
 // cp866 adapts x/text to go-foxpro-dbf, which ships no CP866 decoder.
