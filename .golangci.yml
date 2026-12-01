@@ -3,7 +3,7 @@ version: "2"
 linters:
   exclusions:
     paths:
-      - cmd # local scratch tool, not in the repository
+      - cmd/main.go # local scratch tool, not in the repository
   enable:
     - copyloopvar
     - errorlint

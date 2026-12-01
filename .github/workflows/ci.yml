@@ -26,6 +26,10 @@ jobs:
       - name: Test with coverage
         run: go test -race -covermode=atomic -coverprofile=coverage.out ./...
 
+      - name: Test CLI
+        working-directory: cmd/dbf
+        run: go test -race ./...
+
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v7
         with:
@@ -56,3 +60,10 @@ jobs:
           version: v2.15.0
           working-directory: bench
           args: --config=../.golangci.yml
+
+      - name: Lint CLI
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.15.0
+          working-directory: cmd/dbf
+          args: --config=../../.golangci.yml

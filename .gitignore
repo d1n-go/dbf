@@ -1,6 +1,7 @@
 .idea
-cmd
+/cmd/main.go
 *.dbf
 CLAUDE.md
 *.out
 .DS_Store
+/cmd/dbf/dbf
