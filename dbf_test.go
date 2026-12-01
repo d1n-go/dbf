@@ -687,8 +687,31 @@ func FuzzNew(f *testing.F) {
 			}
 			count++
 		}
-		if r.Err() == nil && uint32(count) != r.RecordsCount() {
+		if r.Err() != nil {
+			return
+		}
+		if uint32(count) != r.RecordsCount() {
 			t.Fatalf("read %d records without error, header declares %d", count, r.RecordsCount())
+		}
+		// the same records split into ranges
+		if err := r.SeekRecord(0); err != nil {
+			t.Fatalf("SeekRecord(0) = %v", err)
+		}
+		parts, err := r.Split(3)
+		if err != nil {
+			t.Fatalf("Split(3) = %v", err)
+		}
+		total := 0
+		for _, p := range parts {
+			for p.Next() {
+				total++
+			}
+			if err := p.Err(); err != nil {
+				t.Fatalf("range read failed after a clean sequential read: %v", err)
+			}
+		}
+		if total != count {
+			t.Fatalf("ranges read %d records, sequential read %d", total, count)
 		}
 	})
 }

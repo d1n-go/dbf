@@ -53,6 +53,7 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -74,6 +75,8 @@ var (
 	ErrInvalidDeletionFlag = errors.New("invalid deletion flag")
 	ErrInvalidFieldName    = errors.New("invalid field name")
 	ErrNull                = errors.New("null or blank value")
+	ErrNoRandomAccess      = errors.New("input does not support random access")
+	ErrRecordOutOfRange    = errors.New("record index out of range")
 )
 
 // FileType represents the type of DBF file format.
@@ -234,14 +237,24 @@ type Reader struct {
 	decoder       *encoding.Decoder
 	charmap       *charmap.Charmap // set when the encoding is a known single-byte code page
 	text          *textTable       // lookup-table decoder built from charmap; nil otherwise
+	decoderMu     *sync.Mutex      // serializes decoder use, which is shared with Range readers
 	strict        bool
-	reader        *bufio.Reader
-	currentRecord uint32 // number of records consumed from the input by Next()
-	loaded        bool   // the last Next() loaded a record into buf
-	pending       bool   // Next() loaded a record into buf that Read() has not yet returned
-	buf           []byte // raw bytes of the record loaded by Next()
-	scratch       []byte // reusable buffer for decoding field values
-	err           error  // last error during reading
+	bufferSize    int           // target size of the record chunk read at once
+	reader        *bufio.Reader // header input
+	src           io.Reader     // record input: reader, or a section of ra
+	ra            io.ReaderAt   // random access to the input; nil if unsupported
+	base          int64         // offset of the table within ra
+	currentRecord uint32        // number of records consumed from the input by Next()
+	limit         uint32        // index after the last record this Reader returns
+	chunk         []byte        // records read from src at once
+	chunkPos      int           // offset of the next record in chunk
+	chunkEnd      int           // length of the complete records in chunk
+	chunkErr      error         // read error to report after the records in chunk
+	loaded        bool          // the last Next() loaded a record into buf
+	pending       bool          // Next() loaded a record into buf that Read() has not yet returned
+	buf           []byte        // raw bytes of the record loaded by Next(), within chunk
+	scratch       []byte        // reusable buffer for decoding field values
+	err           error         // last error during reading
 
 	file *os.File
 }
@@ -296,6 +309,20 @@ func WithCP1252() Option {
 	return WithEncoding(charmap.Windows1252)
 }
 
+// defaultBufferSize is the default amount of record data read at once.
+const defaultBufferSize = 1 << 20
+
+// WithBufferSize sets how many bytes of records Next reads from the input at
+// once (rounded down to whole records, at least one). The default is 1 MiB.
+// Values <= 0 are ignored.
+func WithBufferSize(n int) Option {
+	return func(r *Reader) {
+		if n > 0 {
+			r.bufferSize = n
+		}
+	}
+}
+
 // WithStrict enables strict validation of record data. Currently a record
 // whose deletion flag is neither ' ' (0x20) nor '*' (0x2A) stops reading
 // with ErrInvalidDeletionFlag. By default any byte other than '*' marks
@@ -306,7 +333,11 @@ func WithStrict() Option {
 	}
 }
 
-// New creates a new DBF Reader from an io.Reader.
+// New creates a new DBF Reader from an io.Reader, starting at its current position.
+//
+// If r also implements io.ReaderAt and io.Seeker (as *os.File, *bytes.Reader
+// and *io.SectionReader do), the Reader supports random access: SeekRecord, Range,
+// Split and ReadParallel. Otherwise those return ErrNoRandomAccess.
 //
 // If no encoding is specified via options, the reader will attempt to
 // auto-detect the encoding from the Language Driver ID byte in the DBF header.
@@ -318,7 +349,17 @@ func WithStrict() Option {
 //	reader, err := dbf.New(file, dbf.WithCP866())
 func New(r io.Reader, opts ...Option) (*Reader, error) {
 	reader := &Reader{
-		reader: bufio.NewReader(r),
+		reader:     bufio.NewReader(r),
+		bufferSize: defaultBufferSize,
+		decoderMu:  new(sync.Mutex),
+	}
+	reader.src = reader.reader
+	if ra, ok := r.(io.ReaderAt); ok {
+		if s, ok := r.(io.Seeker); ok {
+			if pos, err := s.Seek(0, io.SeekCurrent); err == nil {
+				reader.ra, reader.base = ra, pos
+			}
+		}
 	}
 
 	// apply options
@@ -344,6 +385,7 @@ func New(r io.Reader, opts ...Option) (*Reader, error) {
 	if reader.charmap != nil {
 		reader.text = newTextTable(reader.charmap)
 	}
+	reader.limit = reader.recordsCount
 
 	return reader, nil
 }
@@ -713,21 +755,16 @@ type Record struct {
 func (r *Reader) Next() bool {
 	r.pending = false
 	r.loaded = false
-	if r.err != nil || r.currentRecord >= r.recordsCount {
+	if r.err != nil || r.currentRecord >= r.limit {
 		return false
 	}
 
-	if r.buf == nil {
-		r.buf = make([]byte, r.recordBytesNumber)
-	}
-	if _, err := io.ReadFull(r.reader, r.buf); err != nil {
-		if err == io.EOF {
-			// the input ended on a record boundary, but the header promises more records
-			err = io.ErrUnexpectedEOF
-		}
-		r.err = fmt.Errorf("read record %d: %w", r.currentRecord, err)
+	if r.chunkPos >= r.chunkEnd && !r.fill() {
 		return false
 	}
+	size := int(r.recordBytesNumber)
+	r.buf = r.chunk[r.chunkPos : r.chunkPos+size : r.chunkPos+size]
+	r.chunkPos += size
 
 	switch flag := r.buf[0]; {
 	case flag == 0x1A:
@@ -742,6 +779,35 @@ func (r *Reader) Next() bool {
 	r.currentRecord++
 	r.loaded = true
 	r.pending = true
+	return true
+}
+
+// fill reads the next chunk of records. Complete records before a read error
+// are returned first; the error is reported when they run out.
+func (r *Reader) fill() bool {
+	if r.chunkErr != nil {
+		r.err = r.chunkErr
+		return false
+	}
+	size := int(r.recordBytesNumber)
+	n := int(min(uint32(max(r.bufferSize/size, 1)), r.limit-r.currentRecord))
+	if len(r.chunk) < n*size {
+		r.chunk = make([]byte, n*size)
+	}
+	got, err := io.ReadFull(r.src, r.chunk[:n*size])
+	complete := got / size
+	if err != nil {
+		if err == io.EOF {
+			// the input ended on a record boundary, but the header promises more records
+			err = io.ErrUnexpectedEOF
+		}
+		r.chunkErr = fmt.Errorf("read record %d: %w", r.currentRecord+uint32(complete), err)
+		if complete == 0 {
+			r.err = r.chunkErr
+			return false
+		}
+	}
+	r.chunkPos, r.chunkEnd = 0, complete*size
 	return true
 }
 
@@ -978,7 +1044,9 @@ func (r *Reader) appendText(dst, data []byte) ([]byte, error) {
 	if r.text != nil {
 		return r.text.appendDecoded(dst, data), nil
 	}
+	r.decoderMu.Lock()
 	decoded, err := r.decoder.Bytes(data)
+	r.decoderMu.Unlock()
 	if err != nil {
 		return dst, err
 	}
