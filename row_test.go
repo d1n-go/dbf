@@ -400,3 +400,15 @@ func BenchmarkRowString(b *testing.B) {
 		}
 	}
 }
+
+func TestZeroLengthVarchar(t *testing.T) {
+	// var-length bit set on a zero-length field: the length byte does not exist
+	data := buildDBF(0x32, []testField{{"V", 'V', 0, 0}, {"_NullFlags", '0', 1, flagSystem}}, []byte{0x01})
+	r, err := New(bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("New() failed: %v", err)
+	}
+	if _, err := r.ReadAll(); !errors.Is(err, ErrFieldOutOfBounds) {
+		t.Errorf("ReadAll() = %v, want ErrFieldOutOfBounds", err)
+	}
+}
