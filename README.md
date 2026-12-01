@@ -14,6 +14,7 @@ A pure Go library for reading DBF (dBase, FoxPro, Visual FoxPro) files with supp
 - ✅ Automatic encoding detection from Language Driver ID
 - ✅ Support for multiple encodings (CP866, CP1251, CP1252, CP437, CP850, CP852)
 - ✅ Memory-efficient streaming for large files
+- ✅ Fast: zero-allocation `Row` API with typed accessors ([benchmarks](bench/README.md))
 - ✅ Simple, idiomatic Go API
 - ✅ No external dependencies except `golang.org/x/text`
 
@@ -88,6 +89,59 @@ if err := reader.Err(); err != nil {
 }
 ```
 
+### Fastest Path: Row
+
+`Row` is a view of the current record that decodes fields on demand, straight from
+the record bytes, without building a map. Typed accessors parse numbers, dates and
+logicals without going through strings, and `AppendString` decodes text without
+allocating:
+
+```go
+reader, err := dbf.NewFromFile("large.dbf")
+if err != nil {
+    log.Fatal(err)
+}
+defer reader.Close()
+
+name, sum, date := reader.FieldIndex("NAME"), reader.FieldIndex("SUM"), reader.FieldIndex("DATE")
+for reader.Next() {
+    row, err := reader.Row()
+    if err != nil {
+        log.Fatal(err)
+    }
+    n, err := row.String(name)
+    if err != nil {
+        log.Fatal(err)
+    }
+    s, err := row.Float64(sum)
+    if errors.Is(err, dbf.ErrNull) {
+        // blank or VFP null
+    } else if err != nil {
+        log.Fatal(err)
+    }
+    d, _ := row.Time(date)
+    fmt.Println(n, s, d)
+}
+if err := reader.Err(); err != nil {
+    log.Fatal(err)
+}
+```
+
+A `Row` is valid only until the next `Next()`; slices from `Raw` are overwritten.
+
+| Method | Field types |
+|---|---|
+| `String`, `AppendString` | any; same text as `Record.Data` |
+| `Raw` | any; stored bytes, not decoded or trimmed |
+| `Int64` | N, F (integer values), VFP I, memo block numbers |
+| `Float64` | N, F, VFP B, Y, I |
+| `Bool` | L |
+| `Time` | D (midnight UTC), VFP T (UTC, millisecond precision) |
+| `IsNull` | VFP nullable fields |
+
+Typed accessors return `dbf.ErrNull` for blank values and VFP nulls, and an error
+wrapping `ErrUnsupportedType` for a type they cannot convert.
+
 ### Auto-detect Encoding
 
 If the DBF file has a valid Language Driver ID, encoding can be auto-detected:
@@ -116,6 +170,10 @@ decoder := charmap.CodePage850.NewDecoder()
 reader, err := dbf.NewFromFile("data.dbf", dbf.WithDecoder(decoder))
 ```
 
+`WithEncoding`, the `WithCP*` options and auto-detection decode text with a fast
+lookup table. An arbitrary `WithDecoder` uses the slower generic decoder, so prefer
+`WithEncoding` for single-byte code pages.
+
 ### Strict Mode
 
 By default any deletion flag other than `*` marks an active record. With `WithStrict()`,
@@ -125,8 +183,8 @@ a record whose flag is neither ` ` nor `*` stops reading with `ErrInvalidDeletio
 reader, err := dbf.NewFromFile("data.dbf", dbf.WithCP866(), dbf.WithStrict())
 ```
 
-In both modes an end-of-file marker (`0x1A`) before the number of records declared
-in the header is reported as an error wrapping `io.ErrUnexpectedEOF`.
+In both modes an end-of-file marker (`0x1A`) or the end of the input before the number
+of records declared in the header is reported as an error wrapping `io.ErrUnexpectedEOF`.
 
 ### Read from io.Reader
 
@@ -187,7 +245,7 @@ You can also specify any encoding manually using `WithEncoding()` or `WithDecode
 
 | Type | Description | Returned value |
 |------|-------------|----------------|
-| C    | Character   | decoded text, spaces trimmed; raw bytes if the VFP binary flag is set |
+| C    | Character   | decoded text, trailing spaces and NULs trimmed; raw bytes if the VFP binary flag is set |
 | N    | Numeric     | text as stored, e.g. `"123.45"` |
 | F    | Float       | text as stored |
 | D    | Date        | `YYYYMMDD` |
@@ -203,7 +261,7 @@ You can also specify any encoding manually using `WithEncoding()` or `WithDecode
 
 Reading a field of any other type returns `ErrUnsupportedType`.
 
-All field values are returned as strings. Parse them as needed:
+All `Record.Data` values are strings. Parse them as needed, or use the typed `Row` accessors:
 
 ```go
 age, _ := strconv.Atoi(record.Data["AGE"])
