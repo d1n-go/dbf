@@ -204,3 +204,38 @@ func TestMemoShortRead(t *testing.T) {
 		t.Errorf("dBase III memo past the data = %q, %v; want abc", got, err)
 	}
 }
+
+// shortReaderAt violates the io.ReaderAt contract: short reads with a nil error.
+type shortReaderAt struct{ data []byte }
+
+func (s shortReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if off >= int64(len(s.data)) {
+		return 0, nil
+	}
+	return copy(p, s.data[off:]), nil
+}
+
+func TestMemoLengthLimits(t *testing.T) {
+	memo, blocks := fptFile(64, []byte("0123456789"))
+
+	// a short read without an error is still a truncated value
+	r, err := New(bytes.NewReader(memoTable(0x30, blocks)), WithMemo(shortReaderAt{memo[:len(memo)-60]}, int64(len(memo))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Next()
+	row, _ := r.Row()
+	if _, err := row.Memo(0); !errors.Is(err, ErrInvalidMemo) {
+		t.Errorf("Memo() from a short ReaderAt = %v, want ErrInvalidMemo", err)
+	}
+
+	// lengths beyond what int can hold are rejected before allocating
+	defer func(old int64) { maxMemoLength = old }(maxMemoLength)
+	maxMemoLength = 5
+	r, _ = New(bytes.NewReader(memoTable(0x30, blocks)), WithMemo(bytes.NewReader(memo), int64(len(memo))))
+	r.Next()
+	row, _ = r.Row()
+	if _, err := row.Memo(0); !errors.Is(err, ErrInvalidMemo) || !strings.Contains(err.Error(), "too large") {
+		t.Errorf("Memo() over the limit = %v, want ErrInvalidMemo", err)
+	}
+}

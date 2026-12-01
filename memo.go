@@ -133,12 +133,17 @@ func (m *memoFile) appendBlock(dst []byte, block int64) ([]byte, error) {
 	}
 }
 
+// maxMemoLength is the largest memo value appendRange allocates: the int
+// limit, which a 4 GB memo length exceeds where int has 32 bits. A variable
+// so that tests can lower it.
+var maxMemoLength int64 = math.MaxInt
+
 // appendRange appends n bytes at off to dst.
 func (m *memoFile) appendRange(dst []byte, block, off, n int64) ([]byte, error) {
 	if n > m.size-off {
 		return dst, fmt.Errorf("%w: block %d length %d exceeds the %d-byte file", ErrInvalidMemo, block, n, m.size)
 	}
-	if n > int64(math.MaxInt-len(dst)) { // only possible where int is 32 bits
+	if n > maxMemoLength-int64(len(dst)) {
 		return dst, fmt.Errorf("%w: block %d length %d is too large", ErrInvalidMemo, block, n)
 	}
 	start := len(dst)
