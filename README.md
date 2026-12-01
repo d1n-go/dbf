@@ -16,6 +16,7 @@ A pure Go library for reading DBF (dBase, FoxPro, Visual FoxPro) files with supp
 - ✅ Memory-efficient streaming for large files
 - ✅ Fast: zero-allocation `Row` API with typed accessors ([benchmarks](bench/README.md))
 - ✅ Parallel reading and random access to records for files of any size
+- ✅ Go 1.23 iterators and scanning records into structs
 - ✅ Simple, idiomatic Go API
 - ✅ No external dependencies except `golang.org/x/text`
 
@@ -142,6 +143,49 @@ A `Row` is valid only until the next `Next()`; slices from `Raw` are overwritten
 
 Typed accessors return `dbf.ErrNull` for blank values and VFP nulls, and an error
 wrapping `ErrUnsupportedType` for a type they cannot convert.
+
+### Iterators and Structs
+
+`Rows` iterates over records as `Row`s; like `bufio.Scanner`, errors end the loop
+and are reported by `Err`. `Scan` fills a struct per record:
+
+```go
+type Person struct {
+    Name    string     `dbf:"NAME"`
+    Born    time.Time  `dbf:"BIRTHDATE"`
+    Salary  *float64   `dbf:"SALARY"` // nil when blank or null
+    Active  bool                      // untagged: matched to ACTIVE ignoring case
+    Comment string     `dbf:"-"`      // skipped
+}
+
+for p, err := range dbf.Scan[Person](reader) {
+    if err != nil {
+        log.Fatal(err)
+    }
+    fmt.Println(p.Name, p.Born.Year())
+}
+
+for row := range reader.Rows() {
+    // use row
+}
+if err := reader.Err(); err != nil {
+    log.Fatal(err)
+}
+```
+
+`row.Scan(&p)` does the same for a single `Row`, e.g. inside `ReadParallel`.
+Supported field types are `string`, `[]byte`, `bool`, integers (with an overflow
+check), floats, `time.Time`, types implementing `encoding.TextUnmarshaler`, and
+pointers to them. Blank values and VFP nulls give `nil` pointers and zero values.
+A tagged field missing from the table, or an unsupported Go type, is `ErrScan`.
+How a struct maps to the table is computed once and cached.
+
+`Records()` iterates like `Read`, yielding `(*Record, error)`.
+
+### Skipping Deleted Records
+
+`WithSkipDeleted()` makes `Next` (and so `Read`, `Row`, `ReadAll`, the iterators
+and `ReadParallel`) skip records marked as deleted.
 
 ### Very Large Files: Parallel Reading
 

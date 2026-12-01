@@ -5,6 +5,7 @@ import (
 	"runtime"
 	"slices"
 	"sync/atomic"
+	"time"
 
 	lb "github.com/LindsayBradford/go-dbf/godbf"
 	fox "github.com/SebastiaanKlippert/go-foxpro-dbf"
@@ -213,6 +214,63 @@ func typedValues(row dbf.Row, fields []dbf.Field, values []any) error {
 		values[i] = v
 	}
 	return nil
+}
+
+// benchRecord matches the generated table; fields are matched by name.
+type benchRecord struct {
+	ID               int64
+	Fam, Im, Ot      string
+	Addr, Code, Note string
+	Sum1, Sum2, Sum3 float64
+	Qty              int
+	Dt1, Dt2, Dt3    time.Time
+	Flag1, Flag2     bool
+}
+
+// runD1NScan scans every record into a struct with dbf.Scan.
+func runD1NScan(path string) (n int, first any, err error) {
+	r, err := dbf.NewFromFile(path)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer func() { _ = r.Close() }() // read-only: nothing to lose
+	for v, err := range dbf.Scan[benchRecord](r) {
+		if err != nil {
+			return n, nil, err
+		}
+		if n == 0 {
+			first = v
+		}
+		n++
+	}
+	return n, first, nil
+}
+
+// runD1NParallelScan scans every record into a struct on GOMAXPROCS workers.
+func runD1NParallelScan(path string) (n int, first any, err error) {
+	r, err := dbf.NewFromFile(path)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer func() { _ = r.Close() }() // read-only: nothing to lose
+	workers := runtime.GOMAXPROCS(0)
+	counts := make([]int, workers)
+	var firstRow atomic.Value
+	err = r.ReadParallel(workers, func(w int, row dbf.Row) error {
+		var v benchRecord
+		if err := row.Scan(&v); err != nil {
+			return err
+		}
+		if w == 0 && counts[0] == 0 {
+			firstRow.Store(v)
+		}
+		counts[w]++
+		return nil
+	})
+	for _, c := range counts {
+		n += c
+	}
+	return n, firstRow.Load(), err
 }
 
 // cp866 adapts x/text to go-foxpro-dbf, which ships no CP866 decoder.

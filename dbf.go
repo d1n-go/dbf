@@ -239,6 +239,8 @@ type Reader struct {
 	text          *textTable       // lookup-table decoder built from charmap; nil otherwise
 	decoderMu     *sync.Mutex      // serializes decoder use, which is shared with Range readers
 	strict        bool
+	skipDeleted   bool
+	plans         *sync.Map     // struct scan plans by reflect.Type, shared with Range readers
 	bufferSize    int           // target size of the record chunk read at once
 	reader        *bufio.Reader // header input
 	src           io.Reader     // record input: reader, or a section of ra
@@ -323,6 +325,14 @@ func WithBufferSize(n int) Option {
 	}
 }
 
+// WithSkipDeleted makes Next skip records marked as deleted, so they are not
+// returned by Read, Row, ReadAll, the iterators or ReadParallel.
+func WithSkipDeleted() Option {
+	return func(r *Reader) {
+		r.skipDeleted = true
+	}
+}
+
 // WithStrict enables strict validation of record data. Currently a record
 // whose deletion flag is neither ' ' (0x20) nor '*' (0x2A) stops reading
 // with ErrInvalidDeletionFlag. By default any byte other than '*' marks
@@ -352,6 +362,7 @@ func New(r io.Reader, opts ...Option) (*Reader, error) {
 		reader:     bufio.NewReader(r),
 		bufferSize: defaultBufferSize,
 		decoderMu:  new(sync.Mutex),
+		plans:      new(sync.Map),
 	}
 	reader.src = reader.reader
 	if ra, ok := r.(io.ReaderAt); ok {
@@ -755,31 +766,35 @@ type Record struct {
 func (r *Reader) Next() bool {
 	r.pending = false
 	r.loaded = false
-	if r.err != nil || r.currentRecord >= r.limit {
-		return false
-	}
-
-	if r.chunkPos >= r.chunkEnd && !r.fill() {
-		return false
-	}
 	size := int(r.recordBytesNumber)
-	r.buf = r.chunk[r.chunkPos : r.chunkPos+size : r.chunkPos+size]
-	r.chunkPos += size
+	for {
+		if r.err != nil || r.currentRecord >= r.limit {
+			return false
+		}
+		if r.chunkPos >= r.chunkEnd && !r.fill() {
+			return false
+		}
+		r.buf = r.chunk[r.chunkPos : r.chunkPos+size : r.chunkPos+size]
+		r.chunkPos += size
 
-	switch flag := r.buf[0]; {
-	case flag == 0x1A:
-		// end-of-file marker before the declared number of records
-		r.err = fmt.Errorf("read record %d: end-of-file marker, header declares %d records: %w", r.currentRecord, r.recordsCount, io.ErrUnexpectedEOF)
-		return false
-	case r.strict && flag != 0x20 && flag != 0x2A:
-		r.err = fmt.Errorf("%w: 0x%02X in record %d", ErrInvalidDeletionFlag, flag, r.currentRecord)
-		return false
+		switch flag := r.buf[0]; {
+		case flag == 0x1A:
+			// end-of-file marker before the declared number of records
+			r.err = fmt.Errorf("read record %d: end-of-file marker, header declares %d records: %w", r.currentRecord, r.recordsCount, io.ErrUnexpectedEOF)
+			return false
+		case r.strict && flag != 0x20 && flag != 0x2A:
+			r.err = fmt.Errorf("%w: 0x%02X in record %d", ErrInvalidDeletionFlag, flag, r.currentRecord)
+			return false
+		}
+
+		r.currentRecord++
+		if r.skipDeleted && r.buf[0] == 0x2A {
+			continue
+		}
+		r.loaded = true
+		r.pending = true
+		return true
 	}
-
-	r.currentRecord++
-	r.loaded = true
-	r.pending = true
-	return true
 }
 
 // fill reads the next chunk of records. Complete records before a read error
