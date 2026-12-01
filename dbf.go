@@ -25,6 +25,21 @@
 //		}
 //		// process record
 //	}
+//
+// For the highest throughput, use Row: it decodes only the fields asked for,
+// straight from the record bytes, without building a map:
+//
+//	name, sum := reader.FieldIndex("NAME"), reader.FieldIndex("SUM")
+//	for reader.Next() {
+//		row, err := reader.Row()
+//		if err != nil {
+//			log.Fatal(err)
+//		}
+//		n, err := row.String(name)
+//		...
+//		s, err := row.Float64(sum)
+//		...
+//	}
 package dbf
 
 import (
@@ -38,8 +53,8 @@ import (
 	"os"
 	"slices"
 	"strconv"
-	"strings"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/text/encoding"
 	"golang.org/x/text/encoding/charmap"
@@ -58,6 +73,7 @@ var (
 	ErrUnsupportedType     = errors.New("unsupported field type")
 	ErrInvalidDeletionFlag = errors.New("invalid deletion flag")
 	ErrInvalidFieldName    = errors.New("invalid field name")
+	ErrNull                = errors.New("null or blank value")
 )
 
 // FileType represents the type of DBF file format.
@@ -208,16 +224,23 @@ type Reader struct {
 	headerBytesNumber uint16
 	recordBytesNumber uint16
 	fields            []Field
-	fieldBits         []fieldBits // per-field positions in the VFP _NullFlags bitmap
-	nullFlagsStart    int         // offset of the VFP _NullFlags field within a record
-	nullFlagsEnd      int         // end offset of the _NullFlags field; 0 if the table has none
+	index             map[string]int // field position by name
+	offsets           []int          // per-field offset within a record
+	fieldBits         []fieldBits    // per-field positions in the VFP _NullFlags bitmap
+	nullFlagsStart    int            // offset of the VFP _NullFlags field within a record
+	nullFlagsEnd      int            // end offset of the _NullFlags field; 0 if the table has none
+	vfp               bool           // Visual FoxPro table
 
 	decoder       *encoding.Decoder
+	charmap       *charmap.Charmap // set when the encoding is a known single-byte code page
+	text          *textTable       // lookup-table decoder built from charmap; nil otherwise
 	strict        bool
 	reader        *bufio.Reader
 	currentRecord uint32 // number of records consumed from the input by Next()
+	loaded        bool   // the last Next() loaded a record into buf
 	pending       bool   // Next() loaded a record into buf that Read() has not yet returned
 	buf           []byte // raw bytes of the record loaded by Next()
+	scratch       []byte // reusable buffer for decoding field values
 	err           error  // last error during reading
 
 	file *os.File
@@ -232,18 +255,27 @@ type Option func(*Reader)
 //
 // Errors returned by the decoder are not hidden: a failure on a field name
 // is returned by New, and a failure on a field value by Read (and Err).
+//
+// Prefer WithEncoding for single-byte code pages: it lets the reader use a
+// much faster lookup-table decoder.
 func WithDecoder(decoder *encoding.Decoder) Option {
 	return func(r *Reader) {
 		if decoder != nil {
 			r.decoder = decoder
+			r.charmap = nil
 		}
 	}
 }
 
 // WithEncoding sets the text encoding using a charmap.Charmap.
-// This is a convenience wrapper around WithDecoder.
+// A nil charmap is ignored.
 func WithEncoding(cm *charmap.Charmap) Option {
-	return WithDecoder(cm.NewDecoder())
+	return func(r *Reader) {
+		if cm != nil {
+			r.decoder = cm.NewDecoder()
+			r.charmap = cm
+		}
+	}
 }
 
 // WithCP866 sets the encoding to Code Page 866 (Russian MS-DOS).
@@ -309,6 +341,10 @@ func New(r io.Reader, opts ...Option) (*Reader, error) {
 		return nil, fmt.Errorf("read fields: %w", err)
 	}
 
+	if reader.charmap != nil {
+		reader.text = newTextTable(reader.charmap)
+	}
+
 	return reader, nil
 }
 
@@ -368,6 +404,15 @@ func (r *Reader) FieldsCount() int {
 	return len(r.fields)
 }
 
+// FieldIndex returns the position of the named field in Fields, for use
+// with Row methods, or -1 if there is no such field.
+func (r *Reader) FieldIndex(name string) int {
+	if i, ok := r.index[name]; ok {
+		return i
+	}
+	return -1
+}
+
 // readMetadata reads and parses the 32-byte DBF file header.
 func (r *Reader) readMetadata() error {
 	// read file type (1 byte)
@@ -381,6 +426,7 @@ func (r *Reader) readMetadata() error {
 		return fmt.Errorf("%w: 0x%02X", ErrInvalidFileType, b)
 	}
 	r.fileType = fileType
+	r.vfp = fileType == VisualFoxPro || fileType == VisualFoxProAI || fileType == VisualFoxProVarchar
 
 	// read last update date (3 bytes: YY MM DD)
 	dateBytes := make([]byte, 3)
@@ -434,8 +480,10 @@ func (r *Reader) readMetadata() error {
 	// byte 29 (index 17) contains the Language Driver ID
 	// try to auto-detect encoding if not explicitly set
 	if r.decoder == nil {
-		languageDriverID := reserved[17]
-		r.decoder = getDecoderByLDID(languageDriverID)
+		if cm := charmapByLDID(reserved[17]); cm != nil {
+			r.decoder = cm.NewDecoder()
+			r.charmap = cm
+		}
 	}
 
 	return nil
@@ -450,6 +498,7 @@ func (r *Reader) readFields() error {
 
 	// header size gives an upper bound on the number of descriptors
 	r.fields = make([]Field, 0, (headerSize-consumed-1)/int(fieldLength))
+	r.index = make(map[string]int)
 
 	// readMetadata guarantees room for the terminator, and each descriptor is
 	// accepted only if the terminator still fits after it, so consumed < headerSize
@@ -478,11 +527,10 @@ func (r *Reader) readFields() error {
 		if field.Name == "" {
 			return fmt.Errorf("%w: field %d has an empty name", ErrInvalidFieldName, len(r.fields))
 		}
-		for i, f := range r.fields {
-			if f.Name == field.Name {
-				return fmt.Errorf("%w: field %d duplicates name %q of field %d", ErrInvalidFieldName, len(r.fields), field.Name, i)
-			}
+		if i, ok := r.index[field.Name]; ok {
+			return fmt.Errorf("%w: field %d duplicates name %q of field %d", ErrInvalidFieldName, len(r.fields), field.Name, i)
 		}
+		r.index[field.Name] = len(r.fields)
 		r.fields = append(r.fields, field)
 		consumed += int(fieldLength)
 	}
@@ -504,21 +552,24 @@ func (r *Reader) readFields() error {
 		return fmt.Errorf("%w: fields sum to %d bytes but header declares %d", ErrRecordSizeMismatch, total, r.recordBytesNumber)
 	}
 
-	r.assignNullFlagBits()
+	r.computeLayout()
 
 	return nil
 }
 
-// assignNullFlagBits maps fields to bits of the VFP _NullFlags bitmap.
-// Bits are assigned in field order: each Varchar/Varbinary field gets a
-// var-length bit, followed by a null bit if the field is nullable.
-func (r *Reader) assignNullFlagBits() {
+// computeLayout records each field's offset within a record and maps fields
+// to bits of the VFP _NullFlags bitmap. Bits are assigned in field order:
+// each Varchar/Varbinary field gets a var-length bit, followed by a null bit
+// if the field is nullable.
+func (r *Reader) computeLayout() {
+	r.offsets = make([]int, len(r.fields))
 	r.fieldBits = make([]fieldBits, len(r.fields))
 	bit := 0
 	offset := 1 // deletion flag
 	for i, f := range r.fields {
+		r.offsets[i] = offset
 		fb := fieldBits{varLength: -1, null: -1}
-		if r.isVFP() {
+		if r.vfp {
 			if f.Type == '0' {
 				r.nullFlagsStart, r.nullFlagsEnd = offset, offset+int(f.Length)
 			}
@@ -534,11 +585,6 @@ func (r *Reader) assignNullFlagBits() {
 		r.fieldBits[i] = fb
 		offset += int(f.Length)
 	}
-}
-
-// isVFP reports whether the file is a Visual FoxPro table.
-func (r *Reader) isVFP() bool {
-	return r.fileType == VisualFoxPro || r.fileType == VisualFoxProAI || r.fileType == VisualFoxProVarchar
 }
 
 // readField reads a single 32-byte field descriptor.
@@ -564,7 +610,7 @@ func (r *Reader) readField() (Field, error) {
 	var decimalCount byte
 
 	// visual FoxPro stores character field length as a little-endian uint16 in bytes 16-17.
-	if fieldType == 'C' && r.isVFP() {
+	if fieldType == 'C' && r.vfp {
 		length = binary.LittleEndian.Uint16(fieldBytes[16:18])
 	} else {
 		length = uint16(fieldBytes[16])
@@ -578,7 +624,7 @@ func (r *Reader) readField() (Field, error) {
 		Length:        length,
 		DecimalCount:  decimalCount,
 	}
-	if r.isVFP() {
+	if r.vfp {
 		field.Flags = fieldBytes[18]
 	}
 
@@ -598,23 +644,22 @@ func isValidFileType(ft FileType) bool {
 	}
 }
 
-// getDecoderByLDID returns an appropriate text decoder based on the
-// Language Driver ID byte from the DBF header.
-// Returns nil if the Language Driver ID is not recognized.
-func getDecoderByLDID(ldid byte) *encoding.Decoder {
+// charmapByLDID returns the code page for the Language Driver ID byte
+// from the DBF header, or nil if the Language Driver ID is not recognized.
+func charmapByLDID(ldid byte) *charmap.Charmap {
 	switch ldid {
 	case 0x26, 0x65: // CP866 (Russian MS-DOS)
-		return charmap.CodePage866.NewDecoder()
+		return charmap.CodePage866
 	case 0x64: // CP852 (Eastern European MS-DOS)
-		return charmap.CodePage852.NewDecoder()
+		return charmap.CodePage852
 	case 0xC9: // CP1251 (Russian Windows)
-		return charmap.Windows1251.NewDecoder()
+		return charmap.Windows1251
 	case 0x03: // CP1252 (Windows ANSI)
-		return charmap.Windows1252.NewDecoder()
+		return charmap.Windows1252
 	case 0x01: // CP437 (US MS-DOS)
-		return charmap.CodePage437.NewDecoder()
+		return charmap.CodePage437
 	case 0x02: // CP850 (International MS-DOS)
-		return charmap.CodePage850.NewDecoder()
+		return charmap.CodePage850
 	default:
 		return nil
 	}
@@ -667,6 +712,7 @@ type Record struct {
 //	}
 func (r *Reader) Next() bool {
 	r.pending = false
+	r.loaded = false
 	if r.err != nil || r.currentRecord >= r.recordsCount {
 		return false
 	}
@@ -675,6 +721,10 @@ func (r *Reader) Next() bool {
 		r.buf = make([]byte, r.recordBytesNumber)
 	}
 	if _, err := io.ReadFull(r.reader, r.buf); err != nil {
+		if err == io.EOF {
+			// the input ended on a record boundary, but the header promises more records
+			err = io.ErrUnexpectedEOF
+		}
 		r.err = fmt.Errorf("read record %d: %w", r.currentRecord, err)
 		return false
 	}
@@ -690,6 +740,7 @@ func (r *Reader) Next() bool {
 	}
 
 	r.currentRecord++
+	r.loaded = true
 	r.pending = true
 	return true
 }
@@ -697,6 +748,9 @@ func (r *Reader) Next() bool {
 // Read decodes the record loaded by the preceding successful Next() call.
 // It returns ErrReadBeforeNext if there is no such record: Next() was not
 // called, returned false, or its record has already been returned by Read().
+//
+// Each value in Record.Data is a separate string that may be kept freely.
+// Row is faster when not every field is needed or a map is not wanted.
 func (r *Reader) Read() (*Record, error) {
 	if r.err != nil {
 		return nil, r.err
@@ -706,32 +760,25 @@ func (r *Reader) Read() (*Record, error) {
 	}
 	r.pending = false
 
-	recordBytes := r.buf
+	rec := r.buf
 	record := &Record{
-		Deleted: recordBytes[0] == 0x2A, // '*' marks deleted records
+		Deleted: rec[0] == 0x2A, // '*' marks deleted records
 		Data:    make(map[string]string, len(r.fields)),
 	}
 
-	nullFlags := r.nullFlags(recordBytes)
-
-	// parse individual fields
-	offset := 1 // skip deletion flag
-	for i, field := range r.fields {
-		end := offset + int(field.Length)
-		if end > len(recordBytes) {
-			r.err = fmt.Errorf("%w: field %s (offset %d + length %d > record size %d)", ErrFieldOutOfBounds, field.Name, offset, field.Length, len(recordBytes))
-			return nil, r.err
-		}
-		fieldData := recordBytes[offset:end]
-		offset += int(field.Length)
-
+	for i := range r.fields {
+		field := &r.fields[i]
 		// hidden system columns such as _NullFlags are not returned
 		if field.Flags&flagSystem != 0 {
 			continue
 		}
 
-		bits := r.fieldBits[i]
-		if bitSet(nullFlags, bits.null) {
+		data, null, err := r.fieldData(rec, i)
+		if err != nil {
+			r.err = err
+			return nil, err
+		}
+		if null {
 			record.Data[field.Name] = ""
 			if record.Null == nil {
 				record.Null = make(map[string]bool)
@@ -739,24 +786,13 @@ func (r *Reader) Read() (*Record, error) {
 			record.Null[field.Name] = true
 			continue
 		}
-		if bitSet(nullFlags, bits.varLength) {
-			// the actual length of a shorter Varchar/Varbinary value is in the last byte
-			n := int(fieldData[len(fieldData)-1])
-			if n >= len(fieldData) {
-				r.err = fmt.Errorf("%w: field %s var length %d exceeds field length %d", ErrFieldOutOfBounds, field.Name, n, field.Length)
-				return nil, r.err
-			}
-			fieldData = fieldData[:n]
-		}
 
-		// decode field value
-		value, err := r.decodeFieldValue(field, fieldData)
+		r.scratch, err = r.appendValue(r.scratch[:0], field, data)
 		if err != nil {
 			r.err = fmt.Errorf("decode field %s: %w", field.Name, err)
 			return nil, r.err
 		}
-
-		record.Data[field.Name] = value
+		record.Data[field.Name] = string(r.scratch)
 	}
 
 	return record, nil
@@ -765,11 +801,6 @@ func (r *Reader) Read() (*Record, error) {
 // maxInitialCap limits the initial ReadAll allocation so that a malicious
 // records count in the header cannot cause a huge preallocation.
 const maxInitialCap = 1 << 20
-
-// nullFlags returns the VFP _NullFlags bytes of a record, or nil if the table has none.
-func (r *Reader) nullFlags(record []byte) []byte {
-	return record[r.nullFlagsStart:r.nullFlagsEnd]
-}
 
 // bitSet reports whether bit n (LSB first) is set in flags.
 // Bits outside the bitmap, including n < 0, are reported as unset.
@@ -783,8 +814,9 @@ func bitSet(flags []byte, n int) bool {
 // ReadAll reads all remaining records from the DBF file into memory.
 // If Next() has loaded a record that has not been returned by Read() yet,
 // that record is included as the first element.
-// This is convenient for small files but may consume significant memory for large files.
-// For large files, consider using Next()/Read() for streaming access.
+//
+// ReadAll is meant for small files: decoded records take several times the
+// file size in memory. For large files, stream with Next() and Read() or Row().
 //
 // Example:
 //
@@ -831,116 +863,247 @@ func (r *Reader) Err() error {
 	return r.err
 }
 
-// decodeFieldValue decodes a field's raw bytes into a string based on its type.
-func (r *Reader) decodeFieldValue(field Field, data []byte) (string, error) {
-	if r.isVFP() {
+// fieldData returns the stored bytes of field i in rec, cut to the actual
+// length of a shorter VFP Varchar/Varbinary value, and whether the value is
+// a VFP null.
+func (r *Reader) fieldData(rec []byte, i int) (data []byte, null bool, err error) {
+	field := &r.fields[i]
+	start := r.offsets[i]
+	end := start + int(field.Length)
+	if end > len(rec) {
+		return nil, false, fmt.Errorf("%w: field %s (offset %d + length %d > record size %d)", ErrFieldOutOfBounds, field.Name, start, field.Length, len(rec))
+	}
+	data = rec[start:end]
+	if !r.vfp {
+		return data, false, nil
+	}
+
+	bits := r.fieldBits[i]
+	nullFlags := rec[r.nullFlagsStart:r.nullFlagsEnd]
+	if bitSet(nullFlags, bits.null) {
+		return nil, true, nil
+	}
+	if bitSet(nullFlags, bits.varLength) {
+		// the actual length of a shorter Varchar/Varbinary value is in the last byte
+		n := -1
+		if len(data) > 0 {
+			n = int(data[len(data)-1])
+		}
+		if n < 0 || n >= len(data) {
+			return nil, false, fmt.Errorf("%w: field %s var length %d exceeds field length %d", ErrFieldOutOfBounds, field.Name, n, field.Length)
+		}
+		data = data[:n]
+	}
+	return data, false, nil
+}
+
+// appendValue appends the string form of a field value, as returned in
+// Record.Data, to dst. data is the field's bytes as returned by fieldData.
+func (r *Reader) appendValue(dst []byte, field *Field, data []byte) ([]byte, error) {
+	if r.vfp {
 		switch field.Type {
 		case 'I': // 32-bit little-endian integer
-			if len(data) != 4 {
-				return "", fmt.Errorf("integer field length %d, want 4", len(data))
+			v, err := vfpInt(data)
+			if err != nil {
+				return dst, err
 			}
-			return strconv.FormatInt(int64(int32(binary.LittleEndian.Uint32(data))), 10), nil
+			return strconv.AppendInt(dst, int64(v), 10), nil
 
 		case 'B': // 64-bit little-endian IEEE 754 double
-			if len(data) != 8 {
-				return "", fmt.Errorf("double field length %d, want 8", len(data))
+			v, err := vfpDouble(data)
+			if err != nil {
+				return dst, err
 			}
-			return strconv.FormatFloat(math.Float64frombits(binary.LittleEndian.Uint64(data)), 'f', -1, 64), nil
+			return strconv.AppendFloat(dst, v, 'f', -1, 64), nil
 
 		case 'Y': // 64-bit little-endian integer scaled by 10000
-			if len(data) != 8 {
-				return "", fmt.Errorf("currency field length %d, want 8", len(data))
+			v, err := vfpCurrency(data)
+			if err != nil {
+				return dst, err
 			}
-			return formatCurrency(int64(binary.LittleEndian.Uint64(data))), nil
+			return appendCurrency(dst, v), nil
 
 		case 'T': // Julian day number and milliseconds since midnight, both 32-bit little-endian
 			if len(data) != 8 {
-				return "", fmt.Errorf("datetime field length %d, want 8", len(data))
+				return dst, fmt.Errorf("datetime field length %d, want 8", len(data))
 			}
-			return formatDateTime(int32(binary.LittleEndian.Uint32(data[:4])), int32(binary.LittleEndian.Uint32(data[4:]))), nil
+			return appendDateTime(dst, int32(binary.LittleEndian.Uint32(data[:4])), int32(binary.LittleEndian.Uint32(data[4:]))), nil
 
 		case 'M', 'G', 'P', 'W': // 32-bit little-endian block number in the memo file
 			if len(data) != 4 {
-				return "", fmt.Errorf("memo field length %d, want 4", len(data))
+				return dst, fmt.Errorf("memo field length %d, want 4", len(data))
 			}
 			if block := binary.LittleEndian.Uint32(data); block != 0 {
-				return strconv.FormatUint(uint64(block), 10), nil
+				return strconv.AppendUint(dst, uint64(block), 10), nil
 			}
-			return "", nil
+			return dst, nil
 
 		case 'C': // binary character data is returned as is
 			if field.Flags&flagBinary != 0 {
-				return string(data), nil
+				return append(dst, data...), nil
 			}
 
-		case 'V': // varchar: length already resolved by the caller, no padding to trim
+		case 'V': // varchar: length already resolved by fieldData, no padding to trim
 			if field.Flags&flagBinary != 0 {
-				return string(data), nil
+				return append(dst, data...), nil
 			}
-			decoded, err := r.decoder.Bytes(data)
-			if err != nil {
-				return "", err
-			}
-			return string(decoded), nil
+			return r.appendText(dst, data)
 
 		case 'Q': // varbinary is returned as is
-			return string(data), nil
+			return append(dst, data...), nil
 		}
 	}
 
 	switch field.Type {
-	case 'C': // character field: decode to UTF-8 first, then trim spaces
-		decoded, err := r.decoder.Bytes(data)
-		if err != nil {
-			return "", err
-		}
-		return strings.TrimSpace(string(decoded)), nil
+	case 'C': // character field: right-padded with spaces (some writers pad with NUL)
+		return r.appendText(dst, trimRightPadding(data))
 
-	case 'N', 'F': // numeric and Float fields (ASCII only)
-		return string(bytes.TrimSpace(data)), nil
-
-	case 'D': // date field (format: YYYYMMDD, ASCII only)
-		return string(bytes.TrimSpace(data)), nil
+	case 'N', 'F', 'D', 'M', 'G', 'P', 'B':
+		// numeric, float, date (YYYYMMDD) and dBase memo block numbers: ASCII only
+		return append(dst, trimBlank(data)...), nil
 
 	case 'L': // logical field (boolean)
-		trimmed := bytes.TrimSpace(data)
-		if len(trimmed) > 0 {
-			switch trimmed[0] {
-			case 'T', 't', 'Y', 'y':
-				return "true", nil
-			case 'F', 'f', 'N', 'n':
-				return "false", nil
-			}
+		if v, ok := parseLogical(data); ok {
+			return strconv.AppendBool(dst, v), nil
 		}
-		return "", nil
-
-	case 'M', 'G', 'P', 'B': // memo, general, picture, binary: ASCII block number in the memo file
-		return string(bytes.TrimSpace(data)), nil
+		return dst, nil
 
 	default:
-		return "", fmt.Errorf("%w: %q", ErrUnsupportedType, field.Type)
+		return dst, fmt.Errorf("%w: %q", ErrUnsupportedType, field.Type)
 	}
 }
 
-// formatCurrency formats a VFP currency value stored as an integer scaled by 10000.
-func formatCurrency(v int64) string {
-	sign := ""
+// appendText appends data decoded to UTF-8 to dst.
+func (r *Reader) appendText(dst, data []byte) ([]byte, error) {
+	if r.text != nil {
+		return r.text.appendDecoded(dst, data), nil
+	}
+	decoded, err := r.decoder.Bytes(data)
+	if err != nil {
+		return dst, err
+	}
+	return append(dst, decoded...), nil
+}
+
+// textTable decodes a single-byte code page with a lookup table, which is
+// several times faster than an encoding.Decoder and does not allocate.
+type textTable struct {
+	utf8 [256]uint32 // UTF-8 encoding of each byte, little-endian, zero-padded
+	size [256]uint8  // length of each encoding in bytes
+}
+
+func newTextTable(cm *charmap.Charmap) *textTable {
+	t := &textTable{}
+	var enc [4]byte
+	for b := range 256 {
+		r := cm.DecodeByte(byte(b))
+		clear(enc[:])
+		t.size[b] = uint8(utf8.EncodeRune(enc[:], r))
+		t.utf8[b] = binary.LittleEndian.Uint32(enc[:])
+	}
+	return t
+}
+
+// appendDecoded appends src decoded to UTF-8 to dst. Every byte is one
+// unconditional 4-byte store followed by advancing by the encoding's length.
+func (t *textTable) appendDecoded(dst, src []byte) []byte {
+	n := len(dst)
+	dst = slices.Grow(dst, len(src)*4)
+	buf := dst[:cap(dst)]
+	for _, c := range src {
+		binary.LittleEndian.PutUint32(buf[n:], t.utf8[c])
+		n += int(t.size[c])
+	}
+	return buf[:n]
+}
+
+// trimRightPadding removes trailing spaces and NULs.
+func trimRightPadding(b []byte) []byte {
+	n := len(b)
+	// skip runs of eight spaces at a time: C fields are often mostly padding
+	for n >= 8 && binary.LittleEndian.Uint64(b[n-8:n]) == 0x2020202020202020 {
+		n -= 8
+	}
+	for n > 0 && (b[n-1] == ' ' || b[n-1] == 0) {
+		n--
+	}
+	return b[:n]
+}
+
+// isBlank reports whether c is ASCII whitespace or NUL.
+func isBlank(c byte) bool {
+	return c == ' ' || c == 0 || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'
+}
+
+// trimBlank removes leading and trailing ASCII whitespace and NULs.
+func trimBlank(b []byte) []byte {
+	for len(b) > 0 && isBlank(b[0]) {
+		b = b[1:]
+	}
+	for len(b) > 0 && isBlank(b[len(b)-1]) {
+		b = b[:len(b)-1]
+	}
+	return b
+}
+
+// parseLogical parses an L field: T/t/Y/y is true, F/f/N/n is false;
+// anything else ('?' or blank for an unset value) reports ok == false.
+func parseLogical(data []byte) (v, ok bool) {
+	b := trimBlank(data)
+	if len(b) == 0 {
+		return false, false
+	}
+	switch b[0] {
+	case 'T', 't', 'Y', 'y':
+		return true, true
+	case 'F', 'f', 'N', 'n':
+		return false, true
+	}
+	return false, false
+}
+
+func vfpInt(data []byte) (int32, error) {
+	if len(data) != 4 {
+		return 0, fmt.Errorf("integer field length %d, want 4", len(data))
+	}
+	return int32(binary.LittleEndian.Uint32(data)), nil
+}
+
+func vfpDouble(data []byte) (float64, error) {
+	if len(data) != 8 {
+		return 0, fmt.Errorf("double field length %d, want 8", len(data))
+	}
+	return math.Float64frombits(binary.LittleEndian.Uint64(data)), nil
+}
+
+// vfpCurrency returns a VFP currency value: an integer scaled by 10000.
+func vfpCurrency(data []byte) (int64, error) {
+	if len(data) != 8 {
+		return 0, fmt.Errorf("currency field length %d, want 8", len(data))
+	}
+	return int64(binary.LittleEndian.Uint64(data)), nil
+}
+
+// appendCurrency appends a VFP currency value stored as an integer scaled by 10000.
+func appendCurrency(dst []byte, v int64) []byte {
 	u := uint64(v)
 	if v < 0 {
-		sign = "-"
+		dst = append(dst, '-')
 		u = -u
 	}
-	return fmt.Sprintf("%s%d.%04d", sign, u/10000, u%10000)
+	dst = strconv.AppendUint(dst, u/10000, 10)
+	frac := u % 10000
+	return append(dst, '.', byte('0'+frac/1000), byte('0'+frac/100%10), byte('0'+frac/10%10), byte('0'+frac%10))
 }
 
-// formatDateTime formats a VFP datetime as "2006-01-02T15:04:05",
-// rounding to the nearest second. An all-zero value is returned as "".
-func formatDateTime(julianDay, millis int32) string {
+// appendDateTime appends a VFP datetime as "2006-01-02T15:04:05",
+// rounding to the nearest second. An all-zero value appends nothing.
+func appendDateTime(dst []byte, julianDay, millis int32) []byte {
 	if julianDay == 0 && millis == 0 {
-		return ""
+		return dst
 	}
 	seconds := (int64(julianDay)-julianDayUnixEpoch)*86400 + (int64(millis)+500)/1000
-	return time.Unix(seconds, 0).UTC().Format("2006-01-02T15:04:05")
+	return time.Unix(seconds, 0).UTC().AppendFormat(dst, "2006-01-02T15:04:05")
 }
 
 // Close closes the underlying file if the Reader was created with NewFromFile.

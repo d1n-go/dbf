@@ -24,6 +24,9 @@ the library is normally used:
 | library | API used | values |
 |---|---|---|
 | d1n-go/dbf | `Next`/`Read`, `ReadAll` | `map[string]string`, trimmed |
+| d1n-go/dbf | `Row.String` per field | `[]string`, trimmed |
+| d1n-go/dbf | `Row.AppendString` into one buffer | bytes, as a CSV writer would |
+| d1n-go/dbf | `Row.Float64`/`Time`/`Bool`/`String` | typed, like go-foxpro-dbf and go-dbase |
 | SebastiaanKlippert/go-foxpro-dbf | `RecordAt(i).FieldSlice()` | typed (`int64`, `float64`, `time.Time`), strings not trimmed |
 | LindsayBradford/go-dbf | `GetRowAsSlice(i)` (whole file in memory) | `[]string`, trimmed |
 | valentin-kaiser/go-dbase | `Next().Values()`, `TrimSpaces` | typed, trimmed |
@@ -47,3 +50,19 @@ mostly Cyrillic text. Apple M1 Pro, darwin/arm64, go1.27.4, median of 3.
 | SebastiaanKlippert/go-foxpro-dbf v1.2.0 | 4.75 s | 122 | 2376 | 39.3 | 1875 | 11 MB |
 | LindsayBradford/go-dbf v1.0.0-aplha.4 | 8.19 s | 71 | 4096 | 45.0 | 2571 | 1136 MB |
 | valentin-kaiser/go-dbase v1.14.6 | 17.97 s | 32 | 8985 | 99.9 | 41225 | 12 MB |
+
+### Row API and lookup-table decoding
+
+| library | time | MB/s | ns/rec | allocs/rec | B/rec | max RSS |
+|---|---|---|---|---|---|---|
+| d1n-go/dbf Next/Read | 1.72 s | 337 | 862 | 21.0 | 1505 | 11 MB |
+| d1n-go/dbf ReadAll | 2.01 s | 288 | 1007 | 21.0 | 1529 | 3048 MB |
+| d1n-go/dbf Row.String | 1.08 s | 536 | 541 | 16.0 | 241 | 12 MB |
+| d1n-go/dbf Row.AppendString | 0.69 s | 838 | 346 | 0.0 | 0 | 5 MB |
+| d1n-go/dbf Row typed | 1.50 s | 386 | 750 | 20.0 | 375 | 11 MB |
+| SebastiaanKlippert/go-foxpro-dbf v1.2.0 | 4.75 s | 122 | 2377 | 39.3 | 1875 | 12 MB |
+| LindsayBradford/go-dbf v1.0.0-aplha.4 | 8.22 s | 71 | 4108 | 45.0 | 2571 | 1137 MB |
+| valentin-kaiser/go-dbase v1.14.6 | 17.84 s | 33 | 8921 | 99.9 | 41225 | 12 MB |
+
+The typed row boxes values into `[]any` to match what the other typed readers
+return; most allocations there are that boxing.

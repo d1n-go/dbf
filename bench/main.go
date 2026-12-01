@@ -33,6 +33,9 @@ type library struct {
 var libs = []library{
 	{"d1n", "d1n-go/dbf Next/Read", runD1N},
 	{"d1n-all", "d1n-go/dbf ReadAll", runD1NAll},
+	{"d1n-row", "d1n-go/dbf Row.String", runD1NRowString},
+	{"d1n-append", "d1n-go/dbf Row.AppendString", runD1NRowAppend},
+	{"d1n-typed", "d1n-go/dbf Row typed", runD1NRowTyped},
 	{"fox", "SebastiaanKlippert/go-foxpro-dbf", runFox},
 	{"lb", "LindsayBradford/go-dbf", runLB},
 	{"dbase", "valentin-kaiser/go-dbase", runDbase},

@@ -656,9 +656,39 @@ func FuzzNew(f *testing.F) {
 		if max := (int(r.headerBytesNumber) - 33) / 32; r.FieldsCount() > max {
 			t.Fatalf("%d fields do not fit in %d-byte header", r.FieldsCount(), r.headerBytesNumber)
 		}
-		records, err := r.ReadAll()
-		if err == nil && uint32(len(records)) != r.RecordsCount() {
-			t.Fatalf("ReadAll() returned %d records without error, header declares %d", len(records), r.RecordsCount())
+		count := 0
+		for r.Next() {
+			row, err := r.Row()
+			if err != nil {
+				t.Fatalf("Row() after successful Next() = %v", err)
+			}
+			values := make([]string, r.FieldsCount())
+			errs := make([]error, r.FieldsCount())
+			for i := range values {
+				row.Raw(i)
+				row.IsNull(i)
+				row.Int64(i)
+				row.Float64(i)
+				row.Bool(i)
+				row.Time(i)
+				values[i], errs[i] = row.String(i)
+			}
+			record, err := r.Read()
+			if err != nil {
+				break
+			}
+			for i, f := range r.fields {
+				if f.Flags&flagSystem != 0 {
+					continue
+				}
+				if errs[i] != nil || values[i] != record.Data[f.Name] {
+					t.Fatalf("field %s: Row.String() = %q, %v; Read() = %q", f.Name, values[i], errs[i], record.Data[f.Name])
+				}
+			}
+			count++
+		}
+		if r.Err() == nil && uint32(count) != r.RecordsCount() {
+			t.Fatalf("read %d records without error, header declares %d", count, r.RecordsCount())
 		}
 	})
 }
@@ -1049,40 +1079,24 @@ func TestStringFieldsCountWithPadding(t *testing.T) {
 	}
 }
 
-func TestGetDecoderByLDID(t *testing.T) {
+func TestCharmapByLDID(t *testing.T) {
 	tests := []struct {
 		ldid byte
-		cm   *charmap.Charmap
-		text string
+		want *charmap.Charmap
 	}{
-		{0x26, charmap.CodePage866, "Привет"},
-		{0x65, charmap.CodePage866, "Привет"},
-		{0x64, charmap.CodePage852, "Łódź"},
-		{0xC9, charmap.Windows1251, "Привет"},
-		{0x03, charmap.Windows1252, "Café"},
-		{0x01, charmap.CodePage437, "Café"},
-		{0x02, charmap.CodePage850, "Café"},
+		{0x26, charmap.CodePage866},
+		{0x65, charmap.CodePage866},
+		{0x64, charmap.CodePage852},
+		{0xC9, charmap.Windows1251},
+		{0x03, charmap.Windows1252},
+		{0x01, charmap.CodePage437},
+		{0x02, charmap.CodePage850},
+		{0xFF, nil},
 	}
 	for _, tt := range tests {
-		dec := getDecoderByLDID(tt.ldid)
-		if dec == nil {
-			t.Errorf("getDecoderByLDID(0x%02X) returned nil, want decoder", tt.ldid)
-			continue
+		if got := charmapByLDID(tt.ldid); got != tt.want {
+			t.Errorf("charmapByLDID(0x%02X) = %v, want %v", tt.ldid, got, tt.want)
 		}
-		encoded, err := tt.cm.NewEncoder().Bytes([]byte(tt.text))
-		if err != nil {
-			t.Fatalf("encode %q: %v", tt.text, err)
-		}
-		decoded, err := dec.Bytes(encoded)
-		if err != nil {
-			t.Fatalf("getDecoderByLDID(0x%02X) decode: %v", tt.ldid, err)
-		}
-		if string(decoded) != tt.text {
-			t.Errorf("getDecoderByLDID(0x%02X) decoded %q, want %q", tt.ldid, decoded, tt.text)
-		}
-	}
-	if getDecoderByLDID(0xFF) != nil {
-		t.Error("getDecoderByLDID(0xFF) should return nil for unknown LDID")
 	}
 }
 
@@ -1249,7 +1263,7 @@ func TestErrAfterTruncation(t *testing.T) {
 		wantErr error
 	}{
 		{"inside record", 5, io.ErrUnexpectedEOF},
-		{"at record boundary", 11, io.EOF},
+		{"at record boundary", 11, io.ErrUnexpectedEOF},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
