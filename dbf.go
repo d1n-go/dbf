@@ -241,6 +241,9 @@ type Reader struct {
 	strict        bool
 	skipDeleted   bool
 	plans         *sync.Map     // struct scan plans by reflect.Type, shared with Range readers
+	memo          *memoFile     // memo file; nil if there is none
+	memoFile      *os.File      // memo file opened by NewFromFile, closed by Close
+	memoBuf       []byte        // reusable buffer for memo values
 	bufferSize    int           // target size of the record chunk read at once
 	reader        *bufio.Reader // header input
 	src           io.Reader     // record input: reader, or a section of ra
@@ -398,11 +401,21 @@ func New(r io.Reader, opts ...Option) (*Reader, error) {
 	}
 	reader.limit = reader.recordsCount
 
+	if reader.memo != nil {
+		if err := reader.memo.init(reader.fileType); err != nil {
+			return nil, fmt.Errorf("read memo file: %w", err)
+		}
+	}
+
 	return reader, nil
 }
 
 // NewFromFile creates a new DBF Reader from a file path.
 // This is a convenience wrapper around New() for file-based reading.
+//
+// If the table has memo fields and WithMemo is not given, the memo file with
+// the same name and a .fpt or .dbt extension (in any case) is opened too. A
+// missing memo file is not an error; reading a memo value returns ErrNoMemo.
 //
 // Example:
 //
@@ -420,6 +433,12 @@ func NewFromFile(path string, opts ...Option) (*Reader, error) {
 	}
 
 	reader.file = file
+	if reader.memo == nil && reader.hasMemoFields() {
+		if err := reader.openSiblingMemo(path); err != nil {
+			_ = reader.Close()
+			return nil, err
+		}
+	}
 	return reader, nil
 }
 
@@ -1189,13 +1208,15 @@ func appendDateTime(dst []byte, julianDay, millis int32) []byte {
 	return time.Unix(seconds, 0).UTC().AppendFormat(dst, "2006-01-02T15:04:05")
 }
 
-// Close closes the underlying file if the Reader was created with NewFromFile.
+// Close closes the files opened by NewFromFile: the table and its memo file.
 // It is a no-op for readers created with New. Close is safe to call multiple times.
 func (r *Reader) Close() error {
-	if r.file != nil {
-		err := r.file.Close()
-		r.file = nil
-		return err
+	var errs []error
+	for _, f := range []**os.File{&r.file, &r.memoFile} {
+		if *f != nil {
+			errs = append(errs, (*f).Close())
+			*f = nil
+		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
