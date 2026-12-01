@@ -240,16 +240,20 @@ func TestMemoErrors(t *testing.T) {
 	}
 }
 
-// failingReaderAt fails every read after the header.
+// failingReaderAt serves header and fails any read beyond it.
 type failingReaderAt struct{ header []byte }
 
 var errDisk = errors.New("disk error")
 
 func (f failingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	n := 0
 	if off < int64(len(f.header)) {
-		return copy(p, f.header[off:]), nil
+		n = copy(p, f.header[off:])
 	}
-	return 0, errDisk
+	if n < len(p) {
+		return n, errDisk
+	}
+	return n, nil
 }
 
 func TestMemoReadErrors(t *testing.T) {
@@ -269,11 +273,19 @@ func TestMemoReadErrors(t *testing.T) {
 			}
 		})
 	}
-	// the dBase IV length is read, then the value read fails
-	header := concat(make([]byte, 512), dBaseIVBlock, []byte{100, 0, 0, 0})
-	r, _ := New(bytes.NewReader(memoTable(0x8B, []int64{1})), WithMemo(failingReaderAt{header: header}, 1<<20))
+	// dBase III text is read in steps; the second step fails
+	header := concat(make([]byte, 512), bytes.Repeat([]byte("a"), 600))
+	r, _ := New(bytes.NewReader(memoTable(0x83, []int64{1})), WithMemo(failingReaderAt{header: header}, 1<<20))
 	r.Next()
 	row, _ := r.Row()
+	if _, err := row.Memo(0); !errors.Is(err, errDisk) {
+		t.Errorf("Memo() of dBase III text = %v, want the read error", err)
+	}
+	// the dBase IV length is read, then the value read fails
+	header = concat(make([]byte, 512), dBaseIVBlock, []byte{100, 0, 0, 0})
+	r, _ = New(bytes.NewReader(memoTable(0x8B, []int64{1})), WithMemo(failingReaderAt{header: header}, 1<<20))
+	r.Next()
+	row, _ = r.Row()
 	if _, err := row.Memo(0); !errors.Is(err, errDisk) {
 		t.Errorf("Memo() = %v, want the read error", err)
 	}
@@ -436,6 +448,35 @@ func TestNewFromFileMemo(t *testing.T) {
 			t.Fatal(err)
 		}
 		// a directory with the memo name is not a memo file
+		if _, err := read(t, path); !errors.Is(err, ErrNoMemo) {
+			t.Errorf("MemoString() = %v, want ErrNoMemo", err)
+		}
+	})
+
+	t.Run("memo file without read permission", func(t *testing.T) {
+		if os.Getuid() == 0 {
+			t.Skip("root ignores file permissions")
+		}
+		path := write(t, "items.dbf", memoTable(0x30, blocks))
+		if err := os.WriteFile(strings.TrimSuffix(path, ".dbf")+".fpt", memo, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := NewFromFile(path); err == nil || !strings.Contains(err.Error(), "open memo file") {
+			t.Errorf("NewFromFile() = %v, want an open error", err)
+		}
+	})
+
+	t.Run("directory without read permission", func(t *testing.T) {
+		if os.Getuid() == 0 {
+			t.Skip("root ignores file permissions")
+		}
+		path := write(t, "items.dbf", memoTable(0x30, blocks))
+		dir := filepath.Dir(path)
+		// files can be opened by name, but the directory cannot be listed
+		if err := os.Chmod(dir, 0o300); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
 		if _, err := read(t, path); !errors.Is(err, ErrNoMemo) {
 			t.Errorf("MemoString() = %v, want ErrNoMemo", err)
 		}
