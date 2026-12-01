@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"slices"
 	"strconv"
@@ -411,4 +412,71 @@ func TestZeroLengthVarchar(t *testing.T) {
 	if _, err := r.ReadAll(); !errors.Is(err, ErrFieldOutOfBounds) {
 		t.Errorf("ReadAll() = %v, want ErrFieldOutOfBounds", err)
 	}
+}
+
+func TestRowErrors(t *testing.T) {
+	t.Run("VFP field lengths", func(t *testing.T) {
+		fields := []testField{{"I", 'I', 3, 0}, {"B", 'B', 3, 0}, {"Y", 'Y', 3, 0}, {"T", 'T', 3, 0}, {"M", 'M', 3, 0}}
+		_, row := loadRow(t, buildDBF(0x30, fields, bytes.Repeat([]byte{1}, 15)), 0)
+		for _, check := range []func() error{
+			func() error { _, err := row.Int64(0); return err },
+			func() error { _, err := row.Float64(0); return err },
+			func() error { _, err := row.Float64(1); return err },
+			func() error { _, err := row.Float64(2); return err },
+			func() error { _, err := row.Time(3); return err },
+			func() error { _, err := row.Int64(4); return err },
+			func() error { _, err := row.String(0); return err },
+		} {
+			if err := check(); err == nil || !strings.Contains(err.Error(), "length 3") {
+				t.Errorf("error = %v, want field length error", err)
+			}
+		}
+	})
+
+	t.Run("malformed text values", func(t *testing.T) {
+		fields := []testField{{"D1", 'D', 8, 0}, {"D2", 'D', 7, 0}, {"N", 'N', 4, 0}}
+		_, row := loadRow(t, buildDBF(0x03, fields, []byte("2024AB012024011 abc")), 0)
+		for i := range 2 {
+			if _, err := row.Time(i); err == nil || !strings.Contains(err.Error(), "invalid date") {
+				t.Errorf("Time(%d) = %v, want invalid date", i, err)
+			}
+		}
+		if _, err := row.Float64(2); err == nil {
+			t.Error("Float64 of abc: want error")
+		}
+	})
+
+	t.Run("invalid var length", func(t *testing.T) {
+		fields := []testField{{"V", 'V', 2, flagNullable}, {"_NullFlags", '0', 1, flagSystem}}
+		_, row := loadRow(t, buildDBF(0x32, fields, []byte{'a', 9, 0x01}), 0)
+		if _, err := row.Bool(0); !errors.Is(err, ErrFieldOutOfBounds) {
+			t.Errorf("Bool() = %v, want ErrFieldOutOfBounds", err)
+		}
+		if _, err := row.String(0); !errors.Is(err, ErrFieldOutOfBounds) {
+			t.Errorf("String() = %v, want ErrFieldOutOfBounds", err)
+		}
+		if row.IsNull(0) {
+			t.Error("IsNull() = true for an invalid value")
+		}
+	})
+
+	t.Run("unsupported type", func(t *testing.T) {
+		_, row := loadRow(t, buildDBF(0x03, []testField{{"X", '@', 1, 0}}, []byte{1}), 0)
+		if _, err := row.String(0); !errors.Is(err, ErrUnsupportedType) || !strings.Contains(err.Error(), "field X") {
+			t.Errorf("String() = %v, want ErrUnsupportedType for field X", err)
+		}
+	})
+
+	t.Run("Row after a read error", func(t *testing.T) {
+		data := createMinimalDBF()
+		r, err := New(bytes.NewReader(data[:len(data)-5]), WithCP866())
+		if err != nil {
+			t.Fatalf("New() failed: %v", err)
+		}
+		for r.Next() {
+		}
+		if _, err := r.Row(); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Errorf("Row() = %v, want the read error", err)
+		}
+	})
 }
