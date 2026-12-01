@@ -59,6 +59,10 @@ import (
 
 	"golang.org/x/text/encoding"
 	"golang.org/x/text/encoding/charmap"
+	"golang.org/x/text/encoding/japanese"
+	"golang.org/x/text/encoding/korean"
+	"golang.org/x/text/encoding/simplifiedchinese"
+	"golang.org/x/text/encoding/traditionalchinese"
 )
 
 // Sentinel errors returned by the library.
@@ -494,6 +498,9 @@ func (r *Reader) readMetadata() error {
 	}
 
 	fileType := FileType(b)
+	if fileType == 0x8C {
+		return fmt.Errorf("%w: 0x8C, dBase 7 (level 7) tables are not supported", ErrInvalidFileType)
+	}
 	if !isValidFileType(fileType) {
 		return fmt.Errorf("%w: 0x%02X", ErrInvalidFileType, b)
 	}
@@ -552,9 +559,10 @@ func (r *Reader) readMetadata() error {
 	// byte 29 (index 17) contains the Language Driver ID
 	// try to auto-detect encoding if not explicitly set
 	if r.decoder == nil {
-		if cm := charmapByLDID(reserved[17]); cm != nil {
-			r.decoder = cm.NewDecoder()
-			r.charmap = cm
+		if enc := encodingByLDID(reserved[17]); enc != nil {
+			r.decoder = enc.NewDecoder()
+			// single-byte code pages get the fast lookup-table decoder
+			r.charmap, _ = enc.(*charmap.Charmap)
 		}
 	}
 
@@ -595,6 +603,11 @@ func (r *Reader) readFields() error {
 		if err != nil {
 			return fmt.Errorf("read field %d: %w", len(r.fields), err)
 		}
+		// dBase 7 (level 7) also uses version 4, but puts a 32-byte language
+		// driver name where the first descriptor would be, so its type byte is 0
+		if r.fileType == dBASEIVNoMemo && len(r.fields) == 0 && field.Type == 0 {
+			return fmt.Errorf("%w: dBase 7 (level 7) tables are not supported", ErrInvalidFileType)
+		}
 		// Record.Data is keyed by name, so names must be non-empty and unique
 		if field.Name == "" {
 			return fmt.Errorf("%w: field %d has an empty name", ErrInvalidFieldName, len(r.fields))
@@ -616,9 +629,17 @@ func (r *Reader) readFields() error {
 	}
 
 	// validate that declared field lengths are consistent with record size
-	var total uint32 = 1 // deletion flag byte
-	for _, f := range r.fields {
-		total += uint32(f.Length)
+	total := recordLength(r.fields, false)
+	if total != uint32(r.recordBytesNumber) && !r.vfp && recordLength(r.fields, true) == uint32(r.recordBytesNumber) {
+		// Clipper and Harbour store the high byte of a C field's length in the
+		// decimal count to allow fields over 255 bytes
+		for i := range r.fields {
+			if f := &r.fields[i]; f.Type == 'C' {
+				f.Length |= uint16(f.DecimalCount) << 8
+				f.DecimalCount = 0
+			}
+		}
+		total = uint32(r.recordBytesNumber)
 	}
 	if total != uint32(r.recordBytesNumber) {
 		return fmt.Errorf("%w: fields sum to %d bytes but header declares %d", ErrRecordSizeMismatch, total, r.recordBytesNumber)
@@ -627,6 +648,20 @@ func (r *Reader) readFields() error {
 	r.computeLayout()
 
 	return nil
+}
+
+// recordLength returns the record size the fields describe, including the
+// deletion flag; with clipper, C fields take the decimal count as the high
+// byte of their length.
+func recordLength(fields []Field, clipper bool) uint32 {
+	total := uint32(1)
+	for _, f := range fields {
+		total += uint32(f.Length)
+		if clipper && f.Type == 'C' {
+			total += uint32(f.DecimalCount) << 8
+		}
+	}
+	return total
 }
 
 // computeLayout records each field's offset within a record and maps fields
@@ -716,25 +751,53 @@ func isValidFileType(ft FileType) bool {
 	}
 }
 
-// charmapByLDID returns the code page for the Language Driver ID byte
-// from the DBF header, or nil if the Language Driver ID is not recognized.
-func charmapByLDID(ldid byte) *charmap.Charmap {
-	switch ldid {
-	case 0x26, 0x65: // CP866 (Russian MS-DOS)
-		return charmap.CodePage866
-	case 0x64: // CP852 (Eastern European MS-DOS)
-		return charmap.CodePage852
-	case 0xC9: // CP1251 (Russian Windows)
-		return charmap.Windows1251
-	case 0x03: // CP1252 (Windows ANSI)
-		return charmap.Windows1252
-	case 0x01: // CP437 (US MS-DOS)
-		return charmap.CodePage437
-	case 0x02: // CP850 (International MS-DOS)
-		return charmap.CodePage850
-	default:
-		return nil
-	}
+// ldidEncodings maps Language Driver IDs (header byte 29) to encodings, as
+// written by dBase, FoxPro and Visual FoxPro. IDs whose code page has no
+// golang.org/x/text implementation (737, 857, 861, 895, 620) are left out.
+var ldidEncodings = map[byte]encoding.Encoding{
+	// DOS code pages
+	0x01: charmap.CodePage437, 0x09: charmap.CodePage437, 0x0B: charmap.CodePage437,
+	0x0D: charmap.CodePage437, 0x0F: charmap.CodePage437, 0x11: charmap.CodePage437,
+	0x15: charmap.CodePage437, 0x18: charmap.CodePage437, 0x19: charmap.CodePage437,
+	0x1B: charmap.CodePage437,
+	0x02: charmap.CodePage850, 0x0A: charmap.CodePage850, 0x0E: charmap.CodePage850,
+	0x10: charmap.CodePage850, 0x12: charmap.CodePage850, 0x14: charmap.CodePage850,
+	0x16: charmap.CodePage850, 0x1A: charmap.CodePage850, 0x1D: charmap.CodePage850,
+	0x25: charmap.CodePage850, 0x37: charmap.CodePage850,
+	0x1F: charmap.CodePage852, 0x22: charmap.CodePage852, 0x23: charmap.CodePage852,
+	0x40: charmap.CodePage852, 0x64: charmap.CodePage852, 0x87: charmap.CodePage852,
+	0x24: charmap.CodePage860,
+	0x1C: charmap.CodePage863, 0x6C: charmap.CodePage863,
+	0x08: charmap.CodePage865, 0x17: charmap.CodePage865, 0x66: charmap.CodePage865,
+	0x26: charmap.CodePage866, 0x65: charmap.CodePage866,
+
+	// Windows code pages; 0x57 ("current ANSI") is 1252 in practice, e.g. ESRI shapefiles
+	0x03: charmap.Windows1252, 0x57: charmap.Windows1252, 0x58: charmap.Windows1252,
+	0x59: charmap.Windows1252,
+	0xC8: charmap.Windows1250,
+	0xC9: charmap.Windows1251,
+	0xCB: charmap.Windows1253,
+	0xCA: charmap.Windows1254,
+	0x7D: charmap.Windows1255,
+	0x7E: charmap.Windows1256,
+	0xCC: charmap.Windows1257,
+	0x50: charmap.Windows874, 0x7C: charmap.Windows874,
+
+	// Macintosh
+	0x04: charmap.Macintosh,
+	0x96: charmap.MacintoshCyrillic,
+
+	// multi-byte East Asian code pages
+	0x13: japanese.ShiftJIS, 0x7B: japanese.ShiftJIS,
+	0x4D: simplifiedchinese.GBK, 0x7A: simplifiedchinese.GBK,
+	0x4E: korean.EUCKR, 0x79: korean.EUCKR,
+	0x4F: traditionalchinese.Big5, 0x78: traditionalchinese.Big5,
+}
+
+// encodingByLDID returns the encoding for a Language Driver ID, or nil if
+// the ID is not recognized.
+func encodingByLDID(ldid byte) encoding.Encoding {
+	return ldidEncodings[ldid]
 }
 
 // String returns a string representation of the Reader for debugging.

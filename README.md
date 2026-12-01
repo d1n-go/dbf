@@ -10,9 +10,9 @@ A pure Go library for reading DBF (dBase, FoxPro, Visual FoxPro) files with supp
 
 ## Features
 
-- ✅ Read DBF files in various formats (dBase III, FoxPro, Visual FoxPro)
+- ✅ Read DBF files in various formats (dBase III, IV and V, Clipper, FoxPro, Visual FoxPro; dBase 7 is not supported)
 - ✅ Automatic encoding detection from Language Driver ID
-- ✅ Support for multiple encodings (CP866, CP1251, CP1252, CP437, CP850, CP852)
+- ✅ Over 20 encodings detected automatically, including DOS, Windows, Mac and East Asian code pages
 - ✅ Memory-efficient streaming for large files
 - ✅ Fast: zero-allocation `Row` API with typed accessors ([benchmarks](bench/README.md))
 - ✅ Parallel reading and random access to records for files of any size
@@ -20,6 +20,25 @@ A pure Go library for reading DBF (dBase, FoxPro, Visual FoxPro) files with supp
 - ✅ Memo fields from `.fpt` (FoxPro, Visual FoxPro) and `.dbt` (dBase III, IV) files
 - ✅ Simple, idiomatic Go API
 - ✅ No external dependencies except `golang.org/x/text`
+
+## Performance
+
+Reading every field of a 580 MB table (2M records, 16 fields, Cyrillic text),
+Apple M1 Pro, file in the OS cache:
+
+| Library | Speed | Peak memory |
+|---|---|---|
+| **d1n-go/dbf**, `ReadParallel` on 8 cores | **4.1 GB/s** | 15 MB |
+| **d1n-go/dbf**, `Row` on 1 core | **940 MB/s** | 6 MB |
+| **d1n-go/dbf**, `Scan` into structs on 1 core | 350 MB/s | 12 MB |
+| **d1n-go/dbf**, `Next`/`Read` on 1 core | 340 MB/s | 12 MB |
+| SebastiaanKlippert/go-foxpro-dbf | 118 MB/s | 12 MB |
+| LindsayBradford/go-dbf | 70 MB/s | 1.1 GB |
+| valentin-kaiser/go-dbase | 31 MB/s | 12 MB |
+
+Memory does not grow with the file size, so multi-gigabyte tables stream in
+constant memory. Methodology, allocations and the full table are in
+[bench/README.md](bench/README.md); reproduce with `cd bench && go run . -gen big.dbf && go run . -f big.dbf`.
 
 ## Installation
 
@@ -315,16 +334,37 @@ for i, field := range reader.Fields() {
 
 ## Supported Encodings
 
-The library automatically detects these encodings from Language Driver ID:
+The library detects these encodings from the Language Driver ID (header byte 29).
+Single-byte code pages use a fast lookup table; East Asian ones use the
+`golang.org/x/text` decoders.
 
 | LDID   | Encoding | Description |
 |--------|----------|-------------|
+| 0x01, 0x09, 0x0B, 0x0D, 0x0F, 0x11, 0x15, 0x18, 0x19, 0x1B | CP437 | US and Western European MS-DOS |
+| 0x02, 0x0A, 0x0E, 0x10, 0x12, 0x14, 0x16, 0x1A, 0x1D, 0x25, 0x37 | CP850 | International MS-DOS |
+| 0x1F, 0x22, 0x23, 0x40, 0x64, 0x87 | CP852 | Eastern European MS-DOS |
+| 0x24 | CP860 | Portuguese MS-DOS |
+| 0x1C, 0x6C | CP863 | French Canadian MS-DOS |
+| 0x08, 0x17, 0x66 | CP865 | Nordic MS-DOS |
 | 0x26, 0x65 | CP866 | Russian MS-DOS |
-| 0x64   | CP852    | Eastern European MS-DOS |
-| 0xC9   | CP1251   | Russian Windows |
-| 0x03   | CP1252   | Windows ANSI |
-| 0x01   | CP437    | US MS-DOS |
-| 0x02   | CP850    | International MS-DOS |
+| 0x03, 0x57, 0x58, 0x59 | Windows-1252 | Western European Windows (0x57 "current ANSI", e.g. ESRI shapefiles) |
+| 0xC8 | Windows-1250 | Eastern European Windows |
+| 0xC9 | Windows-1251 | Russian Windows |
+| 0xCB | Windows-1253 | Greek Windows |
+| 0xCA | Windows-1254 | Turkish Windows |
+| 0x7D | Windows-1255 | Hebrew Windows |
+| 0x7E | Windows-1256 | Arabic Windows |
+| 0xCC | Windows-1257 | Baltic Windows |
+| 0x50, 0x7C | Windows-874 | Thai |
+| 0x04 | Macintosh Roman | |
+| 0x96 | Macintosh Cyrillic | |
+| 0x13, 0x7B | Shift-JIS | Japanese |
+| 0x4D, 0x7A | GBK | Simplified Chinese |
+| 0x4E, 0x79 | EUC-KR | Korean |
+| 0x4F, 0x78 | Big5 | Traditional Chinese |
+
+Tables with LDID `0x00` (common in dBase III files) or a code page without a Go
+implementation (737, 857, 861) need the encoding set explicitly.
 
 You can also specify any encoding manually using `WithEncoding()` or `WithDecoder()`.
 
