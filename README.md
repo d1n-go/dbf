@@ -18,6 +18,7 @@ A pure Go library for reading DBF (dBase, FoxPro, Visual FoxPro) files with supp
 - ✅ Parallel reading and random access to records for files of any size
 - ✅ Go 1.23 iterators and scanning records into structs
 - ✅ Memo fields from `.fpt` (FoxPro, Visual FoxPro) and `.dbt` (dBase III, IV) files
+- ✅ `dbf` command-line tool: table info and conversion to CSV and JSON Lines
 - ✅ Simple, idiomatic Go API
 - ✅ No external dependencies except `golang.org/x/text`
 
@@ -39,6 +40,18 @@ Apple M1 Pro, file in the OS cache:
 Memory does not grow with the file size, so multi-gigabyte tables stream in
 constant memory. Methodology, allocations and the full table are in
 [bench/README.md](bench/README.md); reproduce with `cd bench && go run . -gen big.dbf && go run . -f big.dbf`.
+
+## Command-Line Tool
+
+`dbf` converts tables to CSV or JSON Lines on all CPUs, in table order and constant
+memory: 2.7 GB/s to CSV on the table above, about 140 times faster than Python's
+dbfread. See [cmd/dbf](cmd/dbf/README.md).
+
+```bash
+go install github.com/d1n-go/dbf/cmd/dbf@latest
+dbf info table.dbf
+dbf convert -o table.csv table.dbf
+```
 
 ## Installation
 
